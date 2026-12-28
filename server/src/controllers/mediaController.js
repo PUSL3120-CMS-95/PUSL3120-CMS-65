@@ -1,0 +1,564 @@
+
+const mongoose = require("mongoose");
+const MediaAsset = require("../models/MediaAsset");
+
+const { pipeline } = require("node:stream/promises");
+
+const {
+  uploadFile,
+  downloadFile,
+  getFileInfo,
+  deleteFile,
+} = require("../services/gridFsService");
+
+// UPLOAD MEDIA
+async function uploadMediaAsset(req, res) {
+  let gridFsId = null;
+
+  try {
+    if (!req.file || !req.mediaInfo) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid media file is required",
+      });
+    }
+
+    const filename = req.file.originalname
+      .replace(/\\/g, "/")
+      .split("/")
+      .pop()
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .trim();
+
+    if (!filename || filename.length > 255) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid filename",
+      });
+    }
+
+    const media = new MediaAsset({
+      filename,
+      gridFsId: new mongoose.Types.ObjectId(),
+      workspaceId: req.user.workspaceId,
+      mimeType: req.mediaInfo.mimeType,
+      size: req.mediaInfo.size,
+      uploadedBy: req.user._id,
+    });
+
+    await media.validate();
+
+    gridFsId = await uploadFile({
+      buffer: req.file.buffer,
+      filename,
+      mimeType: req.mediaInfo.mimeType,
+      metadata: {
+        workspaceId: req.user.workspaceId,
+        uploadedBy: req.user._id,
+      },
+    });
+
+    media.gridFsId = gridFsId;
+
+    await media.save();
+
+    return res.status(201).json({
+      success: true,
+      message: "Media uploaded successfully",
+      data: media,
+    });
+  } catch (error) {
+    if (gridFsId) {
+      try {
+        await deleteFile(gridFsId);
+      } catch (cleanupError) {
+        console.error(
+          "Media cleanup failed:",
+          cleanupError.name
+        );
+      }
+    }
+
+    console.error("Media upload failed:", error.name);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to upload media",
+    });
+  }
+}
+
+// LIST WORKSPACE MEDIA
+async function listMediaAssets(req, res) {
+  try {
+    const {
+      search = "",
+      type = "all",
+      folder = "",
+      tag = "",
+      page = "1",
+      limit = "20",
+      sort = "newest",
+    } = req.query;
+
+    // Validate query parameter types
+    const parameters = [
+      search,
+      type,
+      folder,
+      tag,
+      page,
+      limit,
+      sort,
+    ];
+
+    if (
+      parameters.some(
+        (value) => typeof value !== "string"
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid query parameters",
+      });
+    }
+
+    // Validate pagination
+    const pageNumber = Number(page);
+    const pageSize = Number(limit);
+
+    if (
+      !/^\d+$/.test(page) ||
+      !/^\d+$/.test(limit) ||
+      !Number.isSafeInteger(pageNumber) ||
+      !Number.isSafeInteger(pageSize) ||
+      pageNumber < 1 ||
+      pageNumber > 10000 ||
+      pageSize < 1 ||
+      pageSize > 100
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid pagination parameters",
+      });
+    }
+
+    // Validate media type
+    if (!["all", "image", "video"].includes(type)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid media type",
+      });
+    }
+
+    // Validate sorting
+    if (!["newest", "oldest"].includes(sort)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid sort option",
+      });
+    }
+
+    // Validate search and filter lengths
+    if (
+      search.length > 100 ||
+      folder.length > 100 ||
+      tag.length > 50
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Search or filter value is too long",
+      });
+    }
+
+    // Always restrict media to the user's workspace
+    const filter = {
+      workspaceId: req.user.workspaceId,
+    };
+
+    // Search by filename, alt text or tags
+    if (search.trim()) {
+      const escapedSearch = search
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      const searchRegex = new RegExp(
+        escapedSearch,
+        "i"
+      );
+
+      filter.$or = [
+        { filename: searchRegex },
+        { altText: searchRegex },
+        { tags: searchRegex },
+      ];
+    }
+
+    // Filter images or videos
+    if (type === "image") {
+      filter.mimeType = /^image\//;
+    }
+
+    if (type === "video") {
+      filter.mimeType = /^video\//;
+    }
+
+    // Filter by folder
+    if (folder.trim()) {
+      filter.folder = folder.trim();
+    }
+
+    // Filter by tag
+    if (tag.trim()) {
+      filter.tags = tag.trim().toLowerCase();
+    }
+
+    // Sorting
+    const sortOrder = sort === "oldest" ? 1 : -1;
+
+    // Pagination
+    const skip = (pageNumber - 1) * pageSize;
+
+    const [media, total] = await Promise.all([
+      MediaAsset.find(filter)
+        .sort({
+          createdAt: sortOrder,
+          _id: sortOrder,
+        })
+        .skip(skip)
+        .limit(pageSize),
+
+      MediaAsset.countDocuments(filter),
+    ]);
+
+    const totalPages = Math.ceil(total / pageSize);
+
+    return res.status(200).json({
+      success: true,
+      data: media,
+      pagination: {
+        page: pageNumber,
+        limit: pageSize,
+        total,
+        totalPages,
+        hasNextPage: pageNumber < totalPages,
+        hasPreviousPage: pageNumber > 1,
+      },
+    });
+  } catch (error) {
+    console.error(
+      "Media listing failed:",
+      error.name
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve media",
+    });
+  }
+}
+
+// GET SINGLE MEDIA ASSET
+async function getMediaAsset(req, res) {
+  const { mediaId } = req.params;
+
+  if (!mongoose.isObjectIdOrHexString(mediaId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid media ID",
+    });
+  }
+
+  try {
+    const media = await MediaAsset.findOne({
+      _id: mediaId,
+      workspaceId: req.user.workspaceId,
+    });
+
+    if (!media) {
+      return res.status(404).json({
+        success: false,
+        message: "Media not found",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: media,
+    });
+  } catch (error) {
+    console.error("Media retrieval failed:", error.name);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve media",
+    });
+  }
+}
+
+
+// STREAM WORKSPACE MEDIA
+async function streamMediaAsset(req, res, disposition) {
+  const { mediaId } = req.params;
+
+  if (!mongoose.isObjectIdOrHexString(mediaId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid media ID",
+    });
+  }
+
+  try {
+    const media = await MediaAsset.findOne({
+      _id: mediaId,
+      workspaceId: req.user.workspaceId,
+    });
+
+    if (!media) {
+      return res.status(404).json({
+        success: false,
+        message: "Media not found",
+      });
+    }
+
+    const fileInfo = await getFileInfo(media.gridFsId);
+
+    if (!fileInfo) {
+      return res.status(404).json({
+        success: false,
+        message: "Media file not found",
+      });
+    }
+
+    const safeFilename = encodeURIComponent(
+      media.filename
+    ).replace(/[!'()*]/g, (char) =>
+      "%" + char.charCodeAt(0).toString(16).toUpperCase()
+    );
+
+    res.setHeader("Content-Type", media.mimeType);
+
+    res.setHeader(
+      "Content-Length",
+      String(fileInfo.length)
+    );
+
+    res.setHeader(
+      "Content-Disposition",
+      `${disposition}; filename*=UTF-8''${safeFilename}`
+    );
+
+    res.setHeader(
+      "Cache-Control",
+      "private, no-store"
+    );
+
+    res.setHeader(
+      "X-Content-Type-Options",
+      "nosniff"
+    );
+
+    await pipeline(
+      downloadFile(media.gridFsId),
+      res
+    );
+  } catch (error) {
+    console.error("Media streaming failed:", error.name);
+
+    if (res.destroyed) {
+      return;
+    }
+
+    if (res.headersSent) {
+      return res.destroy();
+    }
+
+    res.removeHeader("Content-Type");
+    res.removeHeader("Content-Length");
+    res.removeHeader("Content-Disposition");
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve media file",
+    });
+  }
+}
+
+// PREVIEW MEDIA
+async function previewMediaAsset(req, res) {
+  return streamMediaAsset(req, res, "inline");
+}
+
+// DOWNLOAD MEDIA
+async function downloadMediaAsset(req, res) {
+  return streamMediaAsset(req, res, "attachment");
+}
+
+
+// UPDATE MEDIA METADATA
+async function updateMediaAsset(req, res) {
+  const { mediaId } = req.params;
+  const { altText, tags, folder } = req.body || {};
+
+  if (!mongoose.isObjectIdOrHexString(mediaId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid media ID",
+    });
+  }
+
+  const updates = {};
+
+  if (altText !== undefined) {
+    if (
+      typeof altText !== "string" ||
+      altText.trim().length > 500
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid alt text",
+      });
+    }
+
+    updates.altText = altText.trim();
+  }
+
+  if (tags !== undefined) {
+    if (
+      !Array.isArray(tags) ||
+      tags.length > 20 ||
+      tags.some(
+        (tag) =>
+          typeof tag !== "string" ||
+          !tag.trim() ||
+          tag.trim().length > 50
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid media tags",
+      });
+    }
+
+    updates.tags = [
+      ...new Set(
+        tags.map((tag) => tag.trim().toLowerCase())
+      ),
+    ];
+  }
+
+  if (folder !== undefined) {
+    if (
+      typeof folder !== "string" ||
+      !folder.trim() ||
+      folder.trim().length > 100
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid folder name",
+      });
+    }
+
+    updates.folder = folder.trim();
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: "No valid metadata updates provided",
+    });
+  }
+
+  try {
+    const media = await MediaAsset.findOneAndUpdate(
+      {
+        _id: mediaId,
+        workspaceId: req.user.workspaceId,
+      },
+      { $set: updates },
+      {
+        returnDocument: "after",
+        runValidators: true,
+      }
+    );
+
+    if (!media) {
+      return res.status(404).json({
+        success: false,
+        message: "Media not found",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Media metadata updated successfully",
+      data: media,
+    });
+  } catch (error) {
+    console.error("Media update failed:", error.name);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update media metadata",
+    });
+  }
+}
+
+// DELETE MEDIA ASSET
+async function deleteMediaAsset(req, res) {
+  const { mediaId } = req.params;
+
+  if (!mongoose.isObjectIdOrHexString(mediaId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid media ID",
+    });
+  }
+
+  try {
+    const media = await MediaAsset.findOne({
+      _id: mediaId,
+      workspaceId: req.user.workspaceId,
+    });
+
+    if (!media) {
+      return res.status(404).json({
+        success: false,
+        message: "Media not found",
+      });
+    }
+
+    const fileInfo = await getFileInfo(media.gridFsId);
+
+    if (fileInfo) {
+      await deleteFile(media.gridFsId);
+    }
+
+    await MediaAsset.deleteOne({
+      _id: media._id,
+      workspaceId: req.user.workspaceId,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Media deleted successfully",
+    });
+  } catch (error) {
+    console.error("Media deletion failed:", error.name);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to delete media",
+    });
+  }
+}
+
+module.exports = {
+  uploadMediaAsset,
+  listMediaAssets,
+  getMediaAsset,
+  previewMediaAsset,
+  downloadMediaAsset,
+  updateMediaAsset,
+  deleteMediaAsset,
+};
