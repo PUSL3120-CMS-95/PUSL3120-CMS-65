@@ -7,7 +7,7 @@ const cookieParser = require("cookie-parser");
 const authRoutes = require("./routes/authRoutes");
 const invitationRoutes = require("./routes/invitationRoutes");
 const userRoutes = require("./routes/userRoutes");
-
+const mediaRoutes = require("./routes/mediaRoutes");
 const {
   apiLimiter,
   authLimiter,
@@ -59,6 +59,7 @@ app.get("/api/health", (req, res) => {
 app.use("/api/auth", authRoutes);
 app.use("/api/invitations", invitationRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/media", mediaRoutes);
 
 // Error handling
 app.use(notFound);
