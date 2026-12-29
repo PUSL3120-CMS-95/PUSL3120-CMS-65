@@ -21,7 +21,7 @@ const {
   normalizeHealthCheckResult,
 } = require("./platforms/baseAdapter");
 
-const DEFAULT_DEV_CALLBACK_BASE_URL = "http://localhost:5000/api/integrations";
+const DEFAULT_DEV_CALLBACK_BASE_URL = "http://localhost:5000/api/social-accounts";
 const DEFAULT_REFRESH_BUFFER_MS = 5 * 60 * 1000; // 5 minutes
 const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
 const LOCAL_FALLBACK_ENVS = new Set(["development", "test"]);

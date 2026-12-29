@@ -317,10 +317,10 @@ describe("Member 2 - Social Account Orchestration Service", () => {
       });
 
       expect(devService.resolveRedirectUri("sandbox")).toBe(
-        "http://localhost:5000/api/integrations/sandbox/callback"
+        "http://localhost:5000/api/social-accounts/sandbox/callback"
       );
       expect(testService.resolveRedirectUri("facebook")).toBe(
-        "http://localhost:5000/api/integrations/facebook/callback"
+        "http://localhost:5000/api/social-accounts/facebook/callback"
       );
     });
 
@@ -437,7 +437,7 @@ describe("Member 2 - Social Account Orchestration Service", () => {
 
       const parsedUrl = new URL(result.authorizationUrl);
       expect(parsedUrl.searchParams.get("redirect_uri")).toBe(
-        "http://localhost:5000/api/integrations/sandbox/callback"
+        "http://localhost:5000/api/social-accounts/sandbox/callback"
       );
       expect(parsedUrl.searchParams.get("code_challenge")).toBeTruthy();
       expect(parsedUrl.searchParams.get("code_challenge_method")).toBe("S256");
