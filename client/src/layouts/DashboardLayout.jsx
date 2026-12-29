@@ -20,6 +20,7 @@ export default function DashboardLayout({ title, children }) {
 
     const links = [
         { to: "/dashboard", label: "Dashboard", icon: "dashboard" },
+        { to: "/media-library", label: "Media Library", icon: "media" },
         ...(user.role === "admin"
             ? [{ to: "/users", label: "User Management", icon: "users" }]
             : []),
@@ -147,6 +148,7 @@ function NavIcon({ name }) {
     const paths = {
         logo: "M3 11L21 3L14 21L10 14L3 11ZM10 14L21 3",
         dashboard: "M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H21V21H14Z",
+        media: "M3 3H21V21H3ZM3 17L8 12L13 17L17 13L21 17M16 8A1.5 1.5 0 1 0 16 11A1.5 1.5 0 1 0 16 8",
         users: "M16 21V19A4 4 0 0 0 12 15H6A4 4 0 0 0 2 19V21M9 11A4 4 0 1 0 9 3A4 4 0 1 0 9 11M22 21V19A4 4 0 0 0 19 15M16 3A4 4 0 0 1 16 11",
         mail: "M3 5H21V19H3ZM3 5L12 13L21 5",
         profile: "M12 12A4 4 0 1 0 12 4A4 4 0 1 0 12 12M4 21V19A8 8 0 0 1 20 19V21",

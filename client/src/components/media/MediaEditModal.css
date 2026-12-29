@@ -1,0 +1,149 @@
+
+.m4-edit-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(4px);
+}
+
+.m4-edit-modal {
+    width: 100%;
+    max-width: 580px;
+    max-height: 90vh;
+    overflow-y: auto;
+    background: #ffffff;
+    border-radius: 16px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.2);
+    color: #171717;
+}
+
+.m4-edit-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 24px;
+    border-bottom: 1px solid #e5e5e5;
+}
+
+.m4-edit-header h2 {
+    margin: 0 0 8px;
+    font-size: 21px;
+    font-weight: 700;
+}
+
+.m4-edit-header p {
+    margin: 0;
+    color: #737373;
+    font-size: 14px;
+    overflow-wrap: anywhere;
+}
+
+.m4-edit-close {
+    flex-shrink: 0;
+    width: 36px;
+    height: 36px;
+    border: 1px solid #e5e5e5;
+    border-radius: 8px;
+    background: #ffffff;
+    color: #171717;
+    font-size: 24px;
+    cursor: pointer;
+}
+
+.m4-edit-body {
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    padding: 24px;
+}
+
+.m4-edit-field {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.m4-edit-field label {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.m4-edit-field input,
+.m4-edit-field textarea {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 12px 14px;
+    border: 1px solid #d4d4d4;
+    border-radius: 9px;
+    background: #ffffff;
+    color: #171717;
+    font: inherit;
+    font-size: 14px;
+}
+
+.m4-edit-field textarea {
+    resize: vertical;
+    min-height: 100px;
+}
+
+.m4-edit-field input:focus,
+.m4-edit-field textarea:focus {
+    outline: 2px solid #a3a3a3;
+    outline-offset: 2px;
+}
+
+.m4-edit-field small {
+    color: #737373;
+    font-size: 12px;
+}
+
+.m4-edit-footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: 12px;
+    padding: 20px 24px;
+    border-top: 1px solid #e5e5e5;
+}
+
+.m4-edit-save {
+    padding: 12px 20px;
+    border: 1px solid #171717;
+    border-radius: 9px;
+    background: #171717;
+    color: #ffffff;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.m4-edit-save:hover:not(:disabled) {
+    background: #404040;
+}
+
+.m4-edit-modal button:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+@media (max-width: 600px) {
+    .m4-edit-overlay {
+        padding: 12px;
+    }
+
+    .m4-edit-header,
+    .m4-edit-body,
+    .m4-edit-footer {
+        padding: 18px;
+    }
+
+    .m4-edit-footer button {
+        flex: 1;
+    }
+}

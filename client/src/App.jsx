@@ -15,6 +15,7 @@ import UserManagement from "./pages/UserManagement";
 import Invitations from "./pages/Invitations";
 import AcceptInvitation from "./pages/AcceptInvitation";
 import Profile from "./pages/Profile";
+import MediaLibrary from "./pages/MediaLibrary";
 import ProtectedRoute from "./routes/ProtectedRoute";
 
 import "./App.css";
@@ -41,17 +42,24 @@ function App() {
                         element={<AcceptInvitation />}
                     />
 
-                    <Route element={<ProtectedRoute />}>
-                        <Route
-                            path="/dashboard"
-                            element={<Dashboard />}
-                        />
+                    
+                <Route element={<ProtectedRoute />}>
+                    <Route
+                        path="/dashboard"
+                        element={<Dashboard />}
+    />
 
-                        <Route
-                            path="/profile"
-                            element={<Profile />}
-                        />
-                    </Route>
+                    <Route
+                        path="/profile"
+                        element={<Profile />}
+    />
+
+                    <Route
+                        path="/media-library"
+                        element={<MediaLibrary />}
+    />
+                </Route>
+
 
                     <Route
                         element={
