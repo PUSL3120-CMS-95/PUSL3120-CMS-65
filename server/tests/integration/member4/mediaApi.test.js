@@ -697,7 +697,148 @@ describe(
 
       assert.equal(response.status, 404);
     });
+    // FILENAME RENAME
 
+    test("allows admin to rename media", async () => {
+      const response = await request(app)
+        .patch(`/api/media/${mediaId}`)
+        .set("Authorization", bearer(admin))
+        .send({ filename: "renamed-banner.png" });
+
+      assert.equal(response.status, 200);
+      assert.equal(response.body.success, true);
+      assert.equal(
+        response.body.data.filename,
+        "renamed-banner.png"
+      );
+      assert.equal(response.body.data.gridFsId, gridFsId);
+      assert.equal(response.body.data.mimeType, "image/png");
+      assert.equal(response.body.data.size, validPng.length);
+    });
+
+    test("persists the renamed filename in database", async () => {
+      const media = await MediaAsset.findById(mediaId);
+
+      assert.ok(media);
+      assert.equal(media.filename, "renamed-banner.png");
+      assert.equal(String(media.gridFsId), gridFsId);
+    });
+
+    test("rejects empty filenames", async () => {
+      const response = await request(app)
+        .patch(`/api/media/${mediaId}`)
+        .set("Authorization", bearer(admin))
+        .send({ filename: "   " });
+
+      assert.equal(response.status, 400);
+    });
+
+    test("rejects invalid filename characters", async () => {
+      const response = await request(app)
+        .patch(`/api/media/${mediaId}`)
+        .set("Authorization", bearer(admin))
+        .send({ filename: "../invalid.png" });
+
+      assert.equal(response.status, 400);
+    });
+
+    test("rejects filenames longer than 255 characters", async () => {
+      const response = await request(app)
+        .patch(`/api/media/${mediaId}`)
+        .set("Authorization", bearer(admin))
+        .send({
+          filename: "a".repeat(252) + ".png",
+        });
+
+      assert.equal(response.status, 400);
+    });
+
+    test("rejects incorrect filename extensions", async () => {
+      const response = await request(app)
+        .patch(`/api/media/${mediaId}`)
+        .set("Authorization", bearer(admin))
+        .send({ filename: "renamed-banner.mp4" });
+
+      assert.equal(response.status, 400);
+      assert.equal(
+        response.body.message,
+        "Filename extension must match the media type"
+      );
+
+      const media = await MediaAsset.findById(mediaId);
+
+      assert.equal(media.filename, "renamed-banner.png");
+    });
+
+    test("preserves original file content after rename", async () => {
+      const response = await request(app)
+        .get(`/api/media/${mediaId}/download`)
+        .set("Authorization", bearer(admin))
+        .buffer(true)
+        .parse(binaryParser);
+
+      assert.equal(response.status, 200);
+
+      assert.match(
+        response.headers["content-disposition"],
+        /renamed-banner\.png/
+      );
+
+      assert.deepEqual(response.body, validPng);
+    });
+
+    test("searches media using the renamed filename", async () => {
+      const response = await request(app)
+        .get("/api/media")
+        .query({ search: "renamed-banner" })
+        .set("Authorization", bearer(admin));
+
+      assert.equal(response.status, 200);
+      assert.equal(response.body.pagination.total, 1);
+      assert.equal(response.body.data[0]._id, mediaId);
+    });
+
+    test("rejects unauthenticated media rename", async () => {
+      const response = await request(app)
+        .patch(`/api/media/${mediaId}`)
+        .send({ filename: "unauthorized.png" });
+
+      assert.equal(response.status, 401);
+    });
+
+    test("prevents reviewer and viewer from renaming media", async () => {
+      for (const account of [reviewer, viewer]) {
+        const response = await request(app)
+          .patch(`/api/media/${mediaId}`)
+          .set("Authorization", bearer(account))
+          .send({ filename: "unauthorized.png" });
+
+        assert.equal(response.status, 403);
+      }
+    });
+
+    test("blocks cross-workspace media rename", async () => {
+      const response = await request(app)
+        .patch(`/api/media/${mediaId}`)
+        .set("Authorization", bearer(otherAdmin))
+        .send({ filename: "unauthorized.png" });
+
+      assert.equal(response.status, 404);
+    });
+
+    test("allows editor to rename media", async () => {
+      const response = await request(app)
+        .patch(`/api/media/${mediaId}`)
+        .set("Authorization", bearer(editor))
+        .send({ filename: "editor-renamed.png" });
+
+      assert.equal(response.status, 200);
+      assert.equal(
+        response.body.data.filename,
+        "editor-renamed.png"
+      );
+      assert.equal(response.body.data.gridFsId, gridFsId);
+    });
     // ADMIN DELETION AND CLEANUP
 
     test("allows admin to delete media", async () => {

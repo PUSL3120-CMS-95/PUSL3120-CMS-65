@@ -1,4 +1,4 @@
-
+const path = require("node:path");
 const mongoose = require("mongoose");
 const MediaAsset = require("../models/MediaAsset");
 
@@ -398,7 +398,7 @@ async function downloadMediaAsset(req, res) {
 // UPDATE MEDIA METADATA
 async function updateMediaAsset(req, res) {
   const { mediaId } = req.params;
-  const { altText, tags, folder } = req.body || {};
+  const { filename, altText, tags, folder } = req.body || {};
 
   if (!mongoose.isObjectIdOrHexString(mediaId)) {
     return res.status(400).json({
@@ -408,6 +408,24 @@ async function updateMediaAsset(req, res) {
   }
 
   const updates = {};
+    // Validate and update media filename
+  if (filename !== undefined) {
+    if (
+      typeof filename !== "string" ||
+      !filename.trim() ||
+      filename.trim().length > 255 ||
+      /[<>:"/\\|?*\u0000-\u001f\u007f]/.test(filename) ||
+      [".", ".."].includes(filename.trim()) ||
+      /[. ]$/.test(filename.trim())
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid filename",
+      });
+    }
+
+    updates.filename = filename.trim();
+  }
 
   if (altText !== undefined) {
     if (
@@ -470,6 +488,43 @@ async function updateMediaAsset(req, res) {
   }
 
   try {
+        if (updates.filename !== undefined) {
+      const existingMedia = await MediaAsset.findOne({
+        _id: mediaId,
+        workspaceId: req.user.workspaceId,
+      });
+
+      if (!existingMedia) {
+        return res.status(404).json({
+          success: false,
+          message: "Media not found",
+        });
+      }
+
+      const allowedExtensions = {
+        "image/jpeg": [".jpg", ".jpeg"],
+        "image/png": [".png"],
+        "image/webp": [".webp"],
+        "image/gif": [".gif"],
+        "video/mp4": [".mp4"],
+        "video/webm": [".webm"],
+        "video/quicktime": [".mov"],
+      };
+
+      const extension = path
+        .extname(updates.filename)
+        .toLowerCase();
+
+      if (
+        !allowedExtensions[existingMedia.mimeType]
+          ?.includes(extension)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Filename extension must match the media type",
+        });
+      }
+    }
     const media = await MediaAsset.findOneAndUpdate(
       {
         _id: mediaId,

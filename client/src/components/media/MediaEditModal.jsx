@@ -13,6 +13,9 @@ export default function MediaEditModal({
     onUpdated,
 }) {
     const formId = useId();
+    const [filename, setFilename] = useState(
+        asset.filename || ""
+    );
 
     const [altText, setAltText] = useState(
         asset.altText || ""
@@ -38,6 +41,7 @@ export default function MediaEditModal({
 
         const normalizedFolder = folder.trim();
         const normalizedAltText = altText.trim();
+        const normalizedFilename = filename.trim();
 
         const normalizedTags = [
             ...new Set(
@@ -47,7 +51,16 @@ export default function MediaEditModal({
                     .filter(Boolean)
             ),
         ];
-
+        if (
+            !normalizedFilename ||
+            normalizedFilename.length > 255 ||
+            /[<>:"/\\|?*]/.test(normalizedFilename) ||
+            [".", ".."].includes(normalizedFilename) ||
+            normalizedFilename.endsWith(".")
+        ) {
+            setError("Please enter a valid filename.");
+            return;
+}
         if (!normalizedFolder) {
             setError("Folder name is required.");
             return;
@@ -89,6 +102,7 @@ export default function MediaEditModal({
             updatedAsset = await updateMediaAsset(
                 asset._id,
                 {
+                    filename: normalizedFilename,
                     altText: normalizedAltText,
                     folder: normalizedFolder,
                     tags: normalizedTags,
@@ -143,6 +157,29 @@ export default function MediaEditModal({
 
                 <form onSubmit={handleSubmit}>
                     <div className="m4-edit-body">
+                        <div className="m4-edit-field">
+                            <label htmlFor={`${formId}-filename`}>
+                                Filename
+                            </label>
+
+                            <input
+                                id={`${formId}-filename`}
+                                type="text"
+                                value={filename}
+                                onChange={(event) =>
+                                    setFilename(event.target.value)
+                                }
+                                placeholder="Enter filename"
+                                maxLength={255}
+                                disabled={saving}
+                                required
+                            />
+
+                            <small>
+                                Keep the original file extension.
+                                Maximum 255 characters.
+                            </small>
+                        </div>
                         <div className="m4-edit-field">
                             <label htmlFor={`${formId}-alt`}>
                                 Alt text
