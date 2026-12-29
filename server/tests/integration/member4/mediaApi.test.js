@@ -11,6 +11,9 @@ process.env.JWT_ACCESS_SECRET = "member4-test-access-secret";
 process.env.JWT_REFRESH_SECRET = "member4-test-refresh-secret";
 process.env.JWT_ACCESS_EXPIRES_IN = "15m";
 process.env.JWT_REFRESH_EXPIRES_IN = "7d";
+process.env.MEDIA_URL_SECRET = "a".repeat(64);
+process.env.MEDIA_URL_EXPIRES_IN = "900";
+process.env.MEDIA_PUBLIC_BASE_URL = "http://localhost:5000";
 
 const app = require("../../../src/app");
 
@@ -839,6 +842,186 @@ describe(
       );
       assert.equal(response.body.data.gridFsId, gridFsId);
     });
+  // SIGNED MEDIA URL AND RANGE STREAMING
+
+  test("generates a valid signed media URL", async () => {
+    const response = await request(app)
+      .get(`/api/media/${mediaId}/signed-url`)
+      .set("Authorization", bearer(admin));
+
+    assert.equal(response.status, 200);
+    assert.ok(response.body.data.url);
+    assert.ok(response.body.data.expiresAt);
+
+    const url = new URL(response.body.data.url);
+
+    assert.equal(
+      url.pathname,
+      `/public/media/${mediaId}`
+    );
+
+    assert.ok(url.searchParams.get("exp"));
+    assert.ok(url.searchParams.get("sig"));
+  });
+
+  test("rejects unauthenticated signed URL generation", async () => {
+    const response = await request(app)
+      .get(`/api/media/${mediaId}/signed-url`);
+
+    assert.equal(response.status, 401);
+  });
+
+  test("blocks cross-workspace signed URL generation", async () => {
+    const response = await request(app)
+      .get(`/api/media/${mediaId}/signed-url`)
+      .set("Authorization", bearer(otherAdmin));
+
+    assert.equal(response.status, 404);
+  });
+
+  test("streams signed media without authentication", async () => {
+    const signed = await request(app)
+      .get(`/api/media/${mediaId}/signed-url`)
+      .set("Authorization", bearer(admin));
+
+    assert.equal(signed.status, 200);
+
+    const url = new URL(signed.body.data.url);
+
+    const response = await request(app)
+      .get(url.pathname + url.search)
+      .buffer(true)
+      .parse(binaryParser);
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, validPng);
+  });
+
+  test("rejects unsigned public media requests", async () => {
+    const response = await request(app)
+      .get(`/public/media/${mediaId}`);
+
+    assert.equal(response.status, 403);
+  });
+
+  test("rejects tampered signed media URLs", async () => {
+    const signed = await request(app)
+      .get(`/api/media/${mediaId}/signed-url`)
+      .set("Authorization", bearer(admin));
+
+    assert.equal(signed.status, 200);
+
+    const url = new URL(signed.body.data.url);
+    const signature = url.searchParams.get("sig");
+
+    const tampered =
+      (signature[0] === "a" ? "b" : "a") +
+      signature.slice(1);
+
+    url.searchParams.set("sig", tampered);
+
+    const response = await request(app)
+      .get(url.pathname + url.search);
+
+    assert.equal(response.status, 403);
+  });
+
+  test("rejects expired signed media URLs", async () => {
+    const { createHmac } = require("node:crypto");
+
+    const expiredAt =
+      Math.floor(Date.now() / 1000) - 60;
+
+    const signature = createHmac(
+      "sha256",
+      Buffer.from(process.env.MEDIA_URL_SECRET, "hex")
+    )
+      .update(`media:${mediaId}:${expiredAt}`)
+      .digest("hex");
+
+    const response = await request(app)
+      .get(
+        `/public/media/${mediaId}?exp=${expiredAt}&sig=${signature}`
+      );
+
+    assert.equal(response.status, 403);
+  });
+
+  test("returns partial media content with HTTP 206", async () => {
+    const response = await request(app)
+      .get(`/api/media/${mediaId}/preview`)
+      .set("Authorization", bearer(admin))
+      .set("Range", "bytes=0-9")
+      .buffer(true)
+      .parse(binaryParser);
+
+    assert.equal(response.status, 206);
+    assert.equal(response.headers["accept-ranges"], "bytes");
+
+    assert.equal(
+      response.headers["content-range"],
+      `bytes 0-9/${validPng.length}`
+    );
+
+    assert.equal(response.headers["content-length"], "10");
+
+    assert.deepEqual(
+      response.body,
+      validPng.subarray(0, 10)
+    );
+  });
+
+  test("supports range streaming through signed URLs", async () => {
+    const signed = await request(app)
+      .get(`/api/media/${mediaId}/signed-url`)
+      .set("Authorization", bearer(admin));
+
+    assert.equal(signed.status, 200);
+
+    const url = new URL(signed.body.data.url);
+
+    const response = await request(app)
+      .get(url.pathname + url.search)
+      .set("Range", "bytes=0-9")
+      .buffer(true)
+      .parse(binaryParser);
+
+    assert.equal(response.status, 206);
+
+    assert.equal(
+      response.headers["content-range"],
+      `bytes 0-9/${validPng.length}`
+    );
+
+    assert.deepEqual(
+      response.body,
+      validPng.subarray(0, 10)
+    );
+  });
+
+  test("rejects unsatisfiable media ranges with HTTP 416", async () => {
+    const response = await request(app)
+      .get(`/api/media/${mediaId}/preview`)
+      .set("Authorization", bearer(admin))
+      .set("Range", "bytes=999999-1000000");
+
+    assert.equal(response.status, 416);
+
+    assert.equal(
+      response.headers["content-range"],
+      `bytes */${validPng.length}`
+    );
+  });
+
+  test("blocks cross-workspace range streaming", async () => {
+    const response = await request(app)
+      .get(`/api/media/${mediaId}/preview`)
+      .set("Authorization", bearer(otherAdmin))
+      .set("Range", "bytes=0-9");
+
+    assert.equal(response.status, 404);
+  });
+
     // ADMIN DELETION AND CLEANUP
 
     test("allows admin to delete media", async () => {

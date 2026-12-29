@@ -9,6 +9,7 @@ const {
   downloadMediaAsset,
   updateMediaAsset,
   deleteMediaAsset,
+  generateSignedMediaUrl,
 } = require("../controllers/mediaController");
 
 const {
@@ -43,6 +44,12 @@ router.post(
 
 // Get single media asset
 router.get("/:mediaId", getMediaAsset);
+
+// Generate signed public media URL
+router.get(
+  "/:mediaId/signed-url",
+  generateSignedMediaUrl
+);
 
 // Preview media
 router.get(

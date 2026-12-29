@@ -11,6 +11,15 @@ const {
   deleteFile,
 } = require("../services/gridFsService");
 
+const {
+  signMediaUrl,
+  verifyMediaUrl,
+} = require("../services/mediaUrlService");
+
+const {
+  parseMediaRange,
+} = require("../services/mediaRangeService");
+
 // UPLOAD MEDIA
 async function uploadMediaAsset(req, res) {
   let gridFsId = null;
@@ -295,8 +304,263 @@ async function getMediaAsset(req, res) {
     });
   }
 }
+// GENERATE SIGNED MEDIA URL
+async function generateSignedMediaUrl(req, res) {
+  const { mediaId } = req.params;
 
+  if (!mongoose.isObjectIdOrHexString(mediaId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid media ID",
+    });
+  }
 
+  try {
+    const media = await MediaAsset.findOne({
+      _id: mediaId,
+      workspaceId: req.user.workspaceId,
+    });
+
+    if (!media) {
+      return res.status(404).json({
+        success: false,
+        message: "Media not found",
+      });
+    }
+
+    const fileInfo = await getFileInfo(
+      media.gridFsId
+    );
+
+    if (!fileInfo) {
+      return res.status(404).json({
+        success: false,
+        message: "Media file not found",
+      });
+    }
+
+    const baseUrl = new URL(
+      process.env.MEDIA_PUBLIC_BASE_URL
+    );
+
+    if (
+      !["http:", "https:"].includes(baseUrl.protocol) ||
+      baseUrl.username ||
+      baseUrl.password ||
+      baseUrl.pathname !== "/" ||
+      baseUrl.search ||
+      baseUrl.hash ||
+      (
+        process.env.NODE_ENV === "production" &&
+        baseUrl.protocol !== "https:"
+      )
+    ) {
+      throw new Error("Invalid public media base URL");
+    }
+
+    const signed = signMediaUrl(
+      media._id.toString()
+    );
+
+    const url = new URL(
+      signed.path,
+      baseUrl.origin
+    ).toString();
+
+    res.setHeader(
+      "Cache-Control",
+      "private, no-store"
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        mediaId: media._id,
+        url,
+        expiresAt: signed.expiresAt,
+      },
+    });
+  } catch (error) {
+    console.error(
+      "Signed media URL generation failed:",
+      error.name
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to generate signed media URL",
+    });
+  }
+}
+
+// SHARED MEDIA FILE STREAMING
+async function streamMediaFile(
+  req,
+  res,
+  media,
+  disposition,
+  isPublic = false
+) {
+  const fileInfo = await getFileInfo(
+    media.gridFsId
+  );
+
+  if (!fileInfo) {
+    return res.status(404).json({
+      success: false,
+      message: "Media file not found",
+    });
+  }
+
+  const fileSize = fileInfo.length;
+
+  const range = parseMediaRange(
+    req.method === "HEAD" || req.headers["if-range"]
+      ? undefined
+      : req.headers.range,
+    fileSize
+  );
+
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Cache-Control", "private, no-store");
+
+  if (range?.invalid) {
+    res.setHeader(
+      "Content-Range",
+      `bytes */${fileSize}`
+    );
+
+    return res.status(416).json({
+      success: false,
+      message: "Requested range is not satisfiable",
+    });
+  }
+
+  const safeFilename = encodeURIComponent(
+    media.filename
+  ).replace(/[!'()*]/g, (char) =>
+    "%" + char.charCodeAt(0).toString(16).toUpperCase()
+  );
+
+  res.setHeader("Content-Type", media.mimeType);
+
+  res.setHeader(
+    "Content-Disposition",
+    `${disposition}; filename*=UTF-8''${safeFilename}`
+  );
+
+  res.setHeader(
+    "X-Content-Type-Options",
+    "nosniff"
+  );
+
+  if (isPublic) {
+    res.setHeader(
+      "Cross-Origin-Resource-Policy",
+      "cross-origin"
+    );
+
+    res.setHeader(
+      "Referrer-Policy",
+      "no-referrer"
+    );
+  }
+
+  if (range) {
+    res.status(206);
+
+    res.setHeader(
+      "Content-Range",
+      `bytes ${range.start}-${range.end}/${fileSize}`
+    );
+
+    res.setHeader(
+      "Content-Length",
+      String(range.length)
+    );
+
+    return pipeline(
+      downloadFile(media.gridFsId, {
+        start: range.start,
+        end: range.end + 1,
+      }),
+      res
+    );
+  }
+
+  res.status(200);
+
+  res.setHeader(
+    "Content-Length",
+    String(fileSize)
+  );
+
+  if (req.method === "HEAD") {
+    return res.end();
+  }
+
+  return pipeline(
+    downloadFile(media.gridFsId),
+    res
+  );
+}
+// STREAM PUBLIC SIGNED MEDIA
+async function streamPublicMediaAsset(req, res) {
+  const { mediaId } = req.params;
+  const { exp, sig } = req.query;
+
+  res.setHeader("Cache-Control", "private, no-store");
+
+  try {
+    if (!verifyMediaUrl(mediaId, exp, sig)) {
+      return res.status(403).json({
+        success: false,
+        message: "Invalid or expired media URL",
+      });
+    }
+
+    const media = await MediaAsset.findById(mediaId);
+
+    if (!media) {
+      return res.status(404).json({
+        success: false,
+        message: "Media not found",
+      });
+    }
+
+    return await streamMediaFile(
+      req,
+      res,
+      media,
+      "inline",
+      true
+    );
+  } catch (error) {
+    console.error(
+      "Public media streaming failed:",
+      error.name
+    );
+
+    if (res.destroyed) {
+      return;
+    }
+
+    if (res.headersSent) {
+      return res.destroy();
+    }
+
+    res.removeHeader("Content-Type");
+    res.removeHeader("Content-Length");
+    res.removeHeader("Content-Disposition");
+    res.removeHeader("Content-Range");
+    res.removeHeader("Accept-Ranges");
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve media file",
+    });
+  }
+}
 // STREAM WORKSPACE MEDIA
 async function streamMediaAsset(req, res, disposition) {
   const { mediaId } = req.params;
@@ -321,49 +585,17 @@ async function streamMediaAsset(req, res, disposition) {
       });
     }
 
-    const fileInfo = await getFileInfo(media.gridFsId);
-
-    if (!fileInfo) {
-      return res.status(404).json({
-        success: false,
-        message: "Media file not found",
-      });
-    }
-
-    const safeFilename = encodeURIComponent(
-      media.filename
-    ).replace(/[!'()*]/g, (char) =>
-      "%" + char.charCodeAt(0).toString(16).toUpperCase()
-    );
-
-    res.setHeader("Content-Type", media.mimeType);
-
-    res.setHeader(
-      "Content-Length",
-      String(fileInfo.length)
-    );
-
-    res.setHeader(
-      "Content-Disposition",
-      `${disposition}; filename*=UTF-8''${safeFilename}`
-    );
-
-    res.setHeader(
-      "Cache-Control",
-      "private, no-store"
-    );
-
-    res.setHeader(
-      "X-Content-Type-Options",
-      "nosniff"
-    );
-
-    await pipeline(
-      downloadFile(media.gridFsId),
-      res
+    return await streamMediaFile(
+      req,
+      res,
+      media,
+      disposition
     );
   } catch (error) {
-    console.error("Media streaming failed:", error.name);
+    console.error(
+      "Media streaming failed:",
+      error.name
+    );
 
     if (res.destroyed) {
       return;
@@ -376,6 +608,8 @@ async function streamMediaAsset(req, res, disposition) {
     res.removeHeader("Content-Type");
     res.removeHeader("Content-Length");
     res.removeHeader("Content-Disposition");
+    res.removeHeader("Content-Range");
+    res.removeHeader("Accept-Ranges");
 
     return res.status(500).json({
       success: false,
@@ -383,7 +617,6 @@ async function streamMediaAsset(req, res, disposition) {
     });
   }
 }
-
 // PREVIEW MEDIA
 async function previewMediaAsset(req, res) {
   return streamMediaAsset(req, res, "inline");
@@ -616,4 +849,6 @@ module.exports = {
   downloadMediaAsset,
   updateMediaAsset,
   deleteMediaAsset,
+  generateSignedMediaUrl,
+  streamPublicMediaAsset,
 };

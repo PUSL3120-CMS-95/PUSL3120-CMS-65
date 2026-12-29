@@ -8,6 +8,7 @@ const authRoutes = require("./routes/authRoutes");
 const invitationRoutes = require("./routes/invitationRoutes");
 const userRoutes = require("./routes/userRoutes");
 const mediaRoutes = require("./routes/mediaRoutes");
+const publicMediaRoutes = require("./routes/publicMediaRoutes");
 const {
   apiLimiter,
   authLimiter,
@@ -60,6 +61,8 @@ app.use("/api/auth", authRoutes);
 app.use("/api/invitations", invitationRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/media", mediaRoutes);
+app.use("/public/media", apiLimiter);
+app.use("/public/media", publicMediaRoutes);
 
 // Error handling
 app.use(notFound);

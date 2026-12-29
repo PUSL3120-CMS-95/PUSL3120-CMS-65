@@ -76,11 +76,38 @@ async function uploadFile({
   }
 }
 
-function downloadFile(fileId) {
+function downloadFile(fileId, options = {}) {
   const bucket = getBucket();
 
+  const { start, end } = options;
+
+  const streamOptions = {};
+
+  if (start !== undefined) {
+    if (
+      !Number.isSafeInteger(start) ||
+      start < 0
+    ) {
+      throw new Error("Invalid download start");
+    }
+
+    streamOptions.start = start;
+  }
+
+  if (end !== undefined) {
+    if (
+      !Number.isSafeInteger(end) ||
+      end <= (start ?? 0)
+    ) {
+      throw new Error("Invalid download end");
+    }
+
+    streamOptions.end = end;
+  }
+
   return bucket.openDownloadStream(
-    toObjectId(fileId)
+    toObjectId(fileId),
+    streamOptions
   );
 }
 
