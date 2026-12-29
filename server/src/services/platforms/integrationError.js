@@ -25,6 +25,9 @@ const ERROR_CODES = Object.freeze({
   TOKEN_EXPIRED: "TOKEN_EXPIRED",
   TOKEN_REVOKED: "TOKEN_REVOKED",
   INSUFFICIENT_SCOPES: "INSUFFICIENT_SCOPES",
+  ACCOUNT_NOT_FOUND: "ACCOUNT_NOT_FOUND",
+  ACCOUNT_DISCONNECTED: "ACCOUNT_DISCONNECTED",
+  TOKEN_PERSISTENCE_FAILED: "TOKEN_PERSISTENCE_FAILED",
 
   // External provider runtime errors
   PROVIDER_AUTH_FAILED: "PROVIDER_AUTH_FAILED",
@@ -46,6 +49,9 @@ const DEFAULT_STATUS_CODES = Object.freeze({
   [ERROR_CODES.TOKEN_EXPIRED]: 401,
   [ERROR_CODES.TOKEN_REVOKED]: 401,
   [ERROR_CODES.INSUFFICIENT_SCOPES]: 403,
+  [ERROR_CODES.ACCOUNT_NOT_FOUND]: 404,
+  [ERROR_CODES.ACCOUNT_DISCONNECTED]: 409,
+  [ERROR_CODES.TOKEN_PERSISTENCE_FAILED]: 500,
   [ERROR_CODES.PROVIDER_AUTH_FAILED]: 401,
   [ERROR_CODES.RATE_LIMITED]: 429,
   [ERROR_CODES.PROVIDER_UNAVAILABLE]: 503,
@@ -74,6 +80,11 @@ const SAFE_ERROR_MESSAGES = Object.freeze({
     "Connected social account access has been revoked",
   [ERROR_CODES.INSUFFICIENT_SCOPES]:
     "Connected social account lacks required permissions",
+  [ERROR_CODES.ACCOUNT_NOT_FOUND]: "Connected social account not found",
+  [ERROR_CODES.ACCOUNT_DISCONNECTED]:
+    "Social account is disconnected and must be reconnected",
+  [ERROR_CODES.TOKEN_PERSISTENCE_FAILED]:
+    "Refreshed credentials could not be saved. Please reconnect the social account",
   [ERROR_CODES.PROVIDER_AUTH_FAILED]:
     "Social platform authentication failed",
   [ERROR_CODES.RATE_LIMITED]:
@@ -238,10 +249,18 @@ function normalizeProviderError(
     });
   }
 
-  if (oauthError === "insufficient_scope" || oauthError === "access_denied") {
+  if (oauthError === "insufficient_scope") {
     return new IntegrationError({
       code: ERROR_CODES.INSUFFICIENT_SCOPES,
       message: SAFE_ERROR_MESSAGES[ERROR_CODES.INSUFFICIENT_SCOPES],
+      platform,
+    });
+  }
+
+  if (oauthError === "access_denied") {
+    return new IntegrationError({
+      code: ERROR_CODES.PROVIDER_AUTH_FAILED,
+      message: SAFE_ERROR_MESSAGES[ERROR_CODES.PROVIDER_AUTH_FAILED],
       platform,
     });
   }
