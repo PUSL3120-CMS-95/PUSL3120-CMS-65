@@ -1,27 +1,36 @@
+
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
 const cookieParser = require("cookie-parser");
 
+const authRoutes = require("./routes/authRoutes");
+const invitationRoutes = require("./routes/invitationRoutes");
+const userRoutes = require("./routes/userRoutes");
+
 const {
   createSocialAccountRouter,
 } = require("./routes/socialAccountRoutes");
+
 const {
   IntegrationError,
 } = require("./services/platforms/integrationError");
 
 function tryLoadOptionalM1Export(modulePath, exportName) {
   let resolvedPath;
+
   try {
     resolvedPath = require.resolve(modulePath);
   } catch (error) {
     if (error && error.code === "MODULE_NOT_FOUND") {
       return null;
     }
+
     throw error;
   }
 
   const loaded = require(resolvedPath);
+
   return typeof loaded?.[exportName] === "function"
     ? loaded[exportName]
     : null;
@@ -70,15 +79,15 @@ function createGlobalErrorHandler(fallbackErrorHandler) {
 }
 
 function createApp(options = {}) {
-  const safeOptions = options && typeof options === "object" ? options : {};
+  const safeOptions =
+    options && typeof options === "object" ? options : {};
+
   const app = express();
 
   app.disable("x-powered-by");
 
-  // 1. Security headers
   app.use(helmet());
 
-  // 2. CORS
   app.use(
     cors({
       origin: process.env.CLIENT_URL,
@@ -86,23 +95,55 @@ function createApp(options = {}) {
     })
   );
 
-  // 3. Body & cookie parsing
   app.use(express.json({ limit: "100kb" }));
   app.use(cookieParser());
 
-  // 4. Optional M1 general API rate limiter (never applies protectOrigin to OAuth callbacks)
   const apiLimiter = Object.prototype.hasOwnProperty.call(
     safeOptions,
     "apiLimiter"
   )
     ? safeOptions.apiLimiter
-    : tryLoadOptionalM1Export("./middleware/securityMiddleware", "apiLimiter");
+    : tryLoadOptionalM1Export(
+      "./middleware/securityMiddleware",
+      "apiLimiter"
+    );
+
+  const authLimiter = Object.prototype.hasOwnProperty.call(
+    safeOptions,
+    "authLimiter"
+  )
+    ? safeOptions.authLimiter
+    : tryLoadOptionalM1Export(
+      "./middleware/securityMiddleware",
+      "authLimiter"
+    );
+
+  const protectOrigin = Object.prototype.hasOwnProperty.call(
+    safeOptions,
+    "protectOrigin"
+  )
+    ? safeOptions.protectOrigin
+    : tryLoadOptionalM1Export(
+      "./middleware/securityMiddleware",
+      "protectOrigin"
+    );
 
   if (typeof apiLimiter === "function") {
     app.use("/api", apiLimiter);
   }
 
-  // 5. Health check endpoint
+  if (typeof authLimiter === "function") {
+    app.use("/api/auth/login", authLimiter);
+    app.use("/api/auth/register", authLimiter);
+    app.use("/api/invitations/accept", authLimiter);
+  }
+
+  if (typeof protectOrigin === "function") {
+    app.use("/api/auth/login", protectOrigin);
+    app.use("/api/auth/refresh", protectOrigin);
+    app.use("/api/auth/logout", protectOrigin);
+  }
+
   app.get("/api/health", (req, res) => {
     res.status(200).json({
       success: true,
@@ -110,32 +151,34 @@ function createApp(options = {}) {
     });
   });
 
-  // 6. M2 Social Account Integrations router
-  // Uses real M1 authenticate/authorizeRoles automatically once merged;
-  // fails closed with HTTP 503 on protected routes when M1 middleware is absent.
+  app.use("/api/auth", authRoutes);
+  app.use("/api/invitations", invitationRoutes);
+  app.use("/api/users", userRoutes);
+
   const socialAccountRouter =
     safeOptions.socialAccountRouter || createSocialAccountRouter();
 
   app.use("/api/social-accounts", socialAccountRouter);
 
-  // 7. 404 handler
   const m1NotFound = tryLoadOptionalM1Export(
     "./middleware/errorMiddleware",
     "notFound"
   );
+
   app.use(m1NotFound || defaultNotFound);
 
-  // 8. Global error handler (IntegrationError-aware, safe fallback)
   const m1ErrorHandler = tryLoadOptionalM1Export(
     "./middleware/errorMiddleware",
     "errorHandler"
   );
+
   app.use(createGlobalErrorHandler(m1ErrorHandler));
 
   return app;
 }
 
 const app = createApp();
+
 app.createApp = createApp;
 
 module.exports = app;

@@ -371,7 +371,7 @@ describe("socialAccountRoutes", () => {
           const { app, service } = createTestApp();
 
           const res = await request(app)
-            [method](path)
+          [method](path)
             .set("Authorization", `Bearer role:${role}`);
 
           expect(res.status).toBe(403);
@@ -400,7 +400,7 @@ describe("socialAccountRoutes", () => {
           const { app } = createTestApp();
 
           const res = await request(app)
-            [method](path)
+          [method](path)
             .set("Authorization", `Bearer role:${role}`);
 
           expect(res.status).toBe(200);
@@ -438,7 +438,7 @@ describe("socialAccountRoutes", () => {
         const { app, service } = createTestApp({ authenticate: null });
 
         const res = await request(app)
-          [method](path)
+        [method](path)
           .set("Authorization", "Bearer role:admin");
 
         expect(res.status).toBe(503);
@@ -458,7 +458,7 @@ describe("socialAccountRoutes", () => {
         const { app, service } = createTestApp({ authorizeRoles: null });
 
         const res = await request(app)
-          [method](path)
+        [method](path)
           .set("Authorization", "Bearer role:admin");
 
         expect(res.status).toBe(503);
@@ -534,20 +534,38 @@ describe("socialAccountRoutes", () => {
       expect(service.initiateConnection).not.toHaveBeenCalled();
     });
 
-    test("defaultSocialAccountRouter fails closed with 503 on protected routes when M1 middleware is absent", async () => {
+
+    test("fails closed with 503 when authentication and authorization middleware are explicitly absent", async () => {
+      const router = createSocialAccountRouter({
+        authenticate: null,
+        authorizeRoles: null,
+      });
+
       const app = express();
       app.use(express.json());
-      app.use("/api/social-accounts", defaultSocialAccountRouter);
+      app.use("/api/social-accounts", router);
 
       const res = await request(app).get("/api/social-accounts");
+
       expect(res.status).toBe(503);
-      expect(res.body.code).toBe("SERVICE_UNAVAILABLE");
+      expect(res.body).toEqual({
+        success: false,
+        code: "SERVICE_UNAVAILABLE",
+        message: "Authentication middleware is not configured",
+      });
 
       const connectRes = await request(app).post(
         "/api/social-accounts/sandbox/connect"
       );
+
       expect(connectRes.status).toBe(503);
+      expect(connectRes.body).toEqual({
+        success: false,
+        code: "SERVICE_UNAVAILABLE",
+        message: "Authentication middleware is not configured",
+      });
     });
+
 
     test("fails closed with 503 if rate limiter or controller handler is explicitly null", async () => {
       const { app } = createTestApp({

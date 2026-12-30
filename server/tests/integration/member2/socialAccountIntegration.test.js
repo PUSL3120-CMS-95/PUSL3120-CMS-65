@@ -435,8 +435,10 @@ describe("M2 Task 7.4 - Social Account Express Application Integration", () => {
       });
     });
 
-    test("default exported app fails closed with 503 on all 7 protected routes when M1 middleware is absent", async () => {
+
+    test("default exported app rejects forged tokens with 401 on all 7 protected routes when M1 middleware is present", async () => {
       const accountId = new mongoose.Types.ObjectId().toString();
+
       const protectedCalls = [
         ["get", "/api/social-accounts"],
         ["get", "/api/social-accounts/platforms"],
@@ -449,394 +451,396 @@ describe("M2 Task 7.4 - Social Account Express Application Integration", () => {
 
       for (const [method, path] of protectedCalls) {
         const res = await request(defaultApp)
-          [method](path)
+        [method](path)
           .set("Authorization", "Bearer forged_token");
 
-        expect(res.status).toBe(503);
+        expect(res.status).toBe(401);
         expect(res.body).toEqual({
           success: false,
-          code: "SERVICE_UNAVAILABLE",
-          message: "Authentication middleware is not configured",
+          message: "Invalid or expired access token",
         });
       }
 
-      // Callback still enforces validation on default app without exposing protected routes
+      // OAuth callback remains accessible without JWT authentication,
+      // but still enforces its validation rules.
       const badCbRes = await request(defaultApp).get(
         "/api/social-accounts/sandbox/callback?state=invalid"
       );
+
       expect(badCbRes.status).toBe(400);
       expect(badCbRes.body.code).toBe(ERROR_CODES.VALIDATION_ERROR);
     });
-  });
 
-  describe("2, 3, 4 & 5. Platforms endpoint, authentication, and RBAC through Express app", () => {
-    test("serves GET /api/social-accounts/platforms with registered capabilities", async () => {
-      const { app } = buildIntegratedApp();
 
-      const res = await request(app)
-        .get("/api/social-accounts/platforms")
-        .set("Authorization", "Bearer wsA:viewer");
+    describe("2, 3, 4 & 5. Platforms endpoint, authentication, and RBAC through Express app", () => {
+      test("serves GET /api/social-accounts/platforms with registered capabilities", async () => {
+        const { app } = buildIntegratedApp();
 
-      expect(res.status).toBe(200);
-      expect(res.body.success).toBe(true);
-      expect(res.body.data).toHaveLength(1);
-      expect(res.body.data[0]).toMatchObject({
-        platform: "sandbox",
-        displayName: "Sandbox",
-        isSandbox: true,
-        configured: true,
+        const res = await request(app)
+          .get("/api/social-accounts/platforms")
+          .set("Authorization", "Bearer wsA:viewer");
+
+        expect(res.status).toBe(200);
+        expect(res.body.success).toBe(true);
+        expect(res.body.data).toHaveLength(1);
+        expect(res.body.data[0]).toMatchObject({
+          platform: "sandbox",
+          displayName: "Sandbox",
+          isSandbox: true,
+          configured: true,
+        });
       });
-    });
 
-    test("rejects unauthenticated requests with 401 on all protected routes", async () => {
-      const { app } = buildIntegratedApp();
-      const accountId = new mongoose.Types.ObjectId().toString();
+      test("rejects unauthenticated requests with 401 on all protected routes", async () => {
+        const { app } = buildIntegratedApp();
+        const accountId = new mongoose.Types.ObjectId().toString();
 
-      const protectedCalls = [
-        ["get", "/api/social-accounts"],
-        ["get", "/api/social-accounts/platforms"],
-        ["get", `/api/social-accounts/${accountId}`],
-        ["post", "/api/social-accounts/sandbox/connect"],
-        ["post", `/api/social-accounts/${accountId}/refresh`],
-        ["get", `/api/social-accounts/${accountId}/health`],
-        ["delete", `/api/social-accounts/${accountId}`],
-      ];
+        const protectedCalls = [
+          ["get", "/api/social-accounts"],
+          ["get", "/api/social-accounts/platforms"],
+          ["get", `/api/social-accounts/${accountId}`],
+          ["post", "/api/social-accounts/sandbox/connect"],
+          ["post", `/api/social-accounts/${accountId}/refresh`],
+          ["get", `/api/social-accounts/${accountId}/health`],
+          ["delete", `/api/social-accounts/${accountId}`],
+        ];
 
-      for (const [method, path] of protectedCalls) {
-        const res = await request(app)[method](path);
-        expect(res.status).toBe(401);
-      }
-    });
-
-    test("enforces Admin-only write routes and allows authorized roles on read-only routes", async () => {
-      const { app, sandboxAdapter } = buildIntegratedApp();
-
-      const { callbackRes } = await connectSandboxAccountViaHttp({
-        app,
-        sandboxAdapter,
-        auth: "Bearer wsA:admin",
+        for (const [method, path] of protectedCalls) {
+          const res = await request(app)[method](path);
+          expect(res.status).toBe(401);
+        }
       });
-      expect(callbackRes.status).toBe(200);
-      const accountId = callbackRes.body.data._id;
 
-      // All 4 authorized viewing roles can read
-      for (const role of ["admin", "editor", "reviewer", "viewer"]) {
-        const auth = `Bearer wsA:${role}`;
-        expect(
-          (await request(app).get("/api/social-accounts").set("Authorization", auth))
-            .status
-        ).toBe(200);
-        expect(
-          (
-            await request(app)
-              .get("/api/social-accounts/platforms")
-              .set("Authorization", auth)
-          ).status
-        ).toBe(200);
-        expect(
-          (
-            await request(app)
-              .get(`/api/social-accounts/${accountId}`)
-              .set("Authorization", auth)
-          ).status
-        ).toBe(200);
-      }
+      test("enforces Admin-only write routes and allows authorized roles on read-only routes", async () => {
+        const { app, sandboxAdapter } = buildIntegratedApp();
 
-      // Non-admin roles are rejected (403) on connect, refresh, health, disconnect
-      for (const role of ["editor", "reviewer", "viewer"]) {
-        const auth = `Bearer wsA:${role}`;
-        expect(
-          (
-            await request(app)
-              .post("/api/social-accounts/sandbox/connect")
-              .set("Authorization", auth)
-          ).status
-        ).toBe(403);
-        expect(
-          (
-            await request(app)
-              .post(`/api/social-accounts/${accountId}/refresh`)
-              .set("Authorization", auth)
-          ).status
-        ).toBe(403);
-        expect(
-          (
-            await request(app)
-              .get(`/api/social-accounts/${accountId}/health`)
-              .set("Authorization", auth)
-          ).status
-        ).toBe(403);
-        expect(
-          (
-            await request(app)
-              .delete(`/api/social-accounts/${accountId}`)
-              .set("Authorization", auth)
-          ).status
-        ).toBe(403);
-      }
-    });
-  });
-
-  describe("6, 7 & 9. End-to-end OAuth callback, replay rejection, and zero token exposure", () => {
-    test("completes full connect -> callback -> list -> get -> health -> refresh -> disconnect flow without JWT on callback and with zero token leakage", async () => {
-      const { app, sandboxAdapter, MockSocialAccount } = buildIntegratedApp();
-      const adminAuth = "Bearer wsA:admin";
-
-      const { connectRes, callbackRes, state, code } =
-        await connectSandboxAccountViaHttp({
+        const { callbackRes } = await connectSandboxAccountViaHttp({
           app,
           sandboxAdapter,
-          auth: adminAuth,
+          auth: "Bearer wsA:admin",
+        });
+        expect(callbackRes.status).toBe(200);
+        const accountId = callbackRes.body.data._id;
+
+        // All 4 authorized viewing roles can read
+        for (const role of ["admin", "editor", "reviewer", "viewer"]) {
+          const auth = `Bearer wsA:${role}`;
+          expect(
+            (await request(app).get("/api/social-accounts").set("Authorization", auth))
+              .status
+          ).toBe(200);
+          expect(
+            (
+              await request(app)
+                .get("/api/social-accounts/platforms")
+                .set("Authorization", auth)
+            ).status
+          ).toBe(200);
+          expect(
+            (
+              await request(app)
+                .get(`/api/social-accounts/${accountId}`)
+                .set("Authorization", auth)
+            ).status
+          ).toBe(200);
+        }
+
+        // Non-admin roles are rejected (403) on connect, refresh, health, disconnect
+        for (const role of ["editor", "reviewer", "viewer"]) {
+          const auth = `Bearer wsA:${role}`;
+          expect(
+            (
+              await request(app)
+                .post("/api/social-accounts/sandbox/connect")
+                .set("Authorization", auth)
+            ).status
+          ).toBe(403);
+          expect(
+            (
+              await request(app)
+                .post(`/api/social-accounts/${accountId}/refresh`)
+                .set("Authorization", auth)
+            ).status
+          ).toBe(403);
+          expect(
+            (
+              await request(app)
+                .get(`/api/social-accounts/${accountId}/health`)
+                .set("Authorization", auth)
+            ).status
+          ).toBe(403);
+          expect(
+            (
+              await request(app)
+                .delete(`/api/social-accounts/${accountId}`)
+                .set("Authorization", auth)
+            ).status
+          ).toBe(403);
+        }
+      });
+    });
+
+    describe("6, 7 & 9. End-to-end OAuth callback, replay rejection, and zero token exposure", () => {
+      test("completes full connect -> callback -> list -> get -> health -> refresh -> disconnect flow without JWT on callback and with zero token leakage", async () => {
+        const { app, sandboxAdapter, MockSocialAccount } = buildIntegratedApp();
+        const adminAuth = "Bearer wsA:admin";
+
+        const { connectRes, callbackRes, state, code } =
+          await connectSandboxAccountViaHttp({
+            app,
+            sandboxAdapter,
+            auth: adminAuth,
+          });
+
+        // Connect response omits raw state & PKCE verifier
+        expect(connectRes.body.data).not.toHaveProperty("state");
+        expect(connectRes.body.data).not.toHaveProperty("codeVerifier");
+
+        // Callback succeeded without JWT and with cross-site headers
+        expect(callbackRes.status).toBe(200);
+        const accountId = callbackRes.body.data._id;
+        expect(callbackRes.body.data.platform).toBe("sandbox");
+        expect(callbackRes.body.data.status).toBe("connected");
+        expect(callbackRes.body.data.isMock).toBe(true);
+
+        // Reusing the exact same OAuth state is rejected atomically (400 INVALID_GRANT)
+        const replayRes = await request(app).get(
+          `/api/social-accounts/sandbox/callback?state=${state}&code=${code}`
+        );
+        expect(replayRes.status).toBe(400);
+        expect(replayRes.body).toEqual({
+          success: false,
+          code: ERROR_CODES.INVALID_GRANT,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.INVALID_GRANT],
+          platform: "sandbox",
+          retryable: false,
         });
 
-      // Connect response omits raw state & PKCE verifier
-      expect(connectRes.body.data).not.toHaveProperty("state");
-      expect(connectRes.body.data).not.toHaveProperty("codeVerifier");
+        // Unknown 64-hex OAuth state is rejected
+        const unknownState = crypto.randomBytes(32).toString("hex");
+        const unknownStateRes = await request(app).get(
+          `/api/social-accounts/sandbox/callback?state=${unknownState}&code=fake_code`
+        );
+        expect(unknownStateRes.status).toBe(400);
+        expect(unknownStateRes.body.code).toBe(ERROR_CODES.INVALID_GRANT);
 
-      // Callback succeeded without JWT and with cross-site headers
-      expect(callbackRes.status).toBe(200);
-      const accountId = callbackRes.body.data._id;
-      expect(callbackRes.body.data.platform).toBe("sandbox");
-      expect(callbackRes.body.data.status).toBe("connected");
-      expect(callbackRes.body.data.isMock).toBe(true);
+        // Stored account has encrypted tokens in DB, never plaintext
+        const storedRecord = MockSocialAccount._docs.get(accountId);
+        expect(storedRecord.encryptedAccessToken).toMatch(/^v1:/);
+        expect(storedRecord.encryptedRefreshToken).toMatch(/^v1:/);
 
-      // Reusing the exact same OAuth state is rejected atomically (400 INVALID_GRANT)
-      const replayRes = await request(app).get(
-        `/api/social-accounts/sandbox/callback?state=${state}&code=${code}`
-      );
-      expect(replayRes.status).toBe(400);
-      expect(replayRes.body).toEqual({
-        success: false,
-        code: ERROR_CODES.INVALID_GRANT,
-        message: SAFE_ERROR_MESSAGES[ERROR_CODES.INVALID_GRANT],
-        platform: "sandbox",
-        retryable: false,
+        // Exercise list, get, health, refresh, disconnect
+        const listRes = await request(app)
+          .get("/api/social-accounts")
+          .set("Authorization", adminAuth);
+        expect(listRes.status).toBe(200);
+        expect(listRes.body.data).toHaveLength(1);
+
+        const getRes = await request(app)
+          .get(`/api/social-accounts/${accountId}`)
+          .set("Authorization", adminAuth);
+        expect(getRes.status).toBe(200);
+
+        const healthRes = await request(app)
+          .get(`/api/social-accounts/${accountId}/health`)
+          .set("Authorization", adminAuth);
+        expect(healthRes.status).toBe(200);
+        expect(healthRes.body.data.health.healthy).toBe(true);
+
+        const refreshRes = await request(app)
+          .post(`/api/social-accounts/${accountId}/refresh`)
+          .set("Authorization", adminAuth);
+        expect(refreshRes.status).toBe(200);
+
+        const disconnectRes = await request(app)
+          .delete(`/api/social-accounts/${accountId}`)
+          .set("Authorization", adminAuth);
+        expect(disconnectRes.status).toBe(200);
+        expect(disconnectRes.body.data.account.status).toBe("disconnected");
+        expect(disconnectRes.body.data.remoteRevoked).toBe(true);
+
+        // Verify zero tokens, encrypted blobs, or verifiers ever appeared in ANY HTTP response
+        const allBodies = JSON.stringify([
+          connectRes.body,
+          callbackRes.body,
+          listRes.body,
+          getRes.body,
+          healthRes.body,
+          refreshRes.body,
+          disconnectRes.body,
+        ]);
+        expect(allBodies).not.toContain("encryptedAccessToken");
+        expect(allBodies).not.toContain("encryptedRefreshToken");
+        expect(allBodies).not.toContain("accessToken");
+        expect(allBodies).not.toContain("refreshToken");
+        expect(allBodies).not.toContain("codeVerifier");
+        expect(allBodies).not.toContain("sandbox_at_");
+        expect(allBodies).not.toContain("sandbox_rt_");
+        expect(allBodies).not.toContain("v1:");
       });
 
-      // Unknown 64-hex OAuth state is rejected
-      const unknownState = crypto.randomBytes(32).toString("hex");
-      const unknownStateRes = await request(app).get(
-        `/api/social-accounts/sandbox/callback?state=${unknownState}&code=fake_code`
-      );
-      expect(unknownStateRes.status).toBe(400);
-      expect(unknownStateRes.body.code).toBe(ERROR_CODES.INVALID_GRANT);
+      test("handles provider-denied OAuth callback safely without JWT and consumes state once", async () => {
+        const { app } = buildIntegratedApp();
 
-      // Stored account has encrypted tokens in DB, never plaintext
-      const storedRecord = MockSocialAccount._docs.get(accountId);
-      expect(storedRecord.encryptedAccessToken).toMatch(/^v1:/);
-      expect(storedRecord.encryptedRefreshToken).toMatch(/^v1:/);
+        const connectRes = await request(app)
+          .post("/api/social-accounts/sandbox/connect")
+          .set("Authorization", "Bearer wsA:admin")
+          .send({});
+        const state = new URL(connectRes.body.data.authorizationUrl).searchParams.get(
+          "state"
+        );
 
-      // Exercise list, get, health, refresh, disconnect
-      const listRes = await request(app)
-        .get("/api/social-accounts")
-        .set("Authorization", adminAuth);
-      expect(listRes.status).toBe(200);
-      expect(listRes.body.data).toHaveLength(1);
+        const deniedRes = await request(app).get(
+          `/api/social-accounts/sandbox/callback?state=${state}&error=access_denied&error_description=Sensitive+raw+reason`
+        );
+        expect(deniedRes.status).toBe(401);
+        expect(deniedRes.body).toEqual({
+          success: false,
+          code: ERROR_CODES.PROVIDER_AUTH_FAILED,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.PROVIDER_AUTH_FAILED],
+          platform: "sandbox",
+          retryable: false,
+        });
+        expect(JSON.stringify(deniedRes.body)).not.toContain("Sensitive");
 
-      const getRes = await request(app)
-        .get(`/api/social-accounts/${accountId}`)
-        .set("Authorization", adminAuth);
-      expect(getRes.status).toBe(200);
-
-      const healthRes = await request(app)
-        .get(`/api/social-accounts/${accountId}/health`)
-        .set("Authorization", adminAuth);
-      expect(healthRes.status).toBe(200);
-      expect(healthRes.body.data.health.healthy).toBe(true);
-
-      const refreshRes = await request(app)
-        .post(`/api/social-accounts/${accountId}/refresh`)
-        .set("Authorization", adminAuth);
-      expect(refreshRes.status).toBe(200);
-
-      const disconnectRes = await request(app)
-        .delete(`/api/social-accounts/${accountId}`)
-        .set("Authorization", adminAuth);
-      expect(disconnectRes.status).toBe(200);
-      expect(disconnectRes.body.data.account.status).toBe("disconnected");
-      expect(disconnectRes.body.data.remoteRevoked).toBe(true);
-
-      // Verify zero tokens, encrypted blobs, or verifiers ever appeared in ANY HTTP response
-      const allBodies = JSON.stringify([
-        connectRes.body,
-        callbackRes.body,
-        listRes.body,
-        getRes.body,
-        healthRes.body,
-        refreshRes.body,
-        disconnectRes.body,
-      ]);
-      expect(allBodies).not.toContain("encryptedAccessToken");
-      expect(allBodies).not.toContain("encryptedRefreshToken");
-      expect(allBodies).not.toContain("accessToken");
-      expect(allBodies).not.toContain("refreshToken");
-      expect(allBodies).not.toContain("codeVerifier");
-      expect(allBodies).not.toContain("sandbox_at_");
-      expect(allBodies).not.toContain("sandbox_rt_");
-      expect(allBodies).not.toContain("v1:");
+        // Replaying the consumed denied state fails with INVALID_GRANT
+        const replayRes = await request(app).get(
+          `/api/social-accounts/sandbox/callback?state=${state}&code=any_code`
+        );
+        expect(replayRes.status).toBe(400);
+        expect(replayRes.body.code).toBe(ERROR_CODES.INVALID_GRANT);
+      });
     });
 
-    test("handles provider-denied OAuth callback safely without JWT and consumes state once", async () => {
-      const { app } = buildIntegratedApp();
+    describe("8. Callback and connect rate limiting", () => {
+      test("enforces rate limiting on OAuth callback and connection initiation endpoints", async () => {
+        const { app } = buildIntegratedApp({
+          connectRateLimiter: createConnectRateLimiter({
+            windowMs: 60 * 1000,
+            limit: 2,
+          }),
+          callbackRateLimiter: createCallbackRateLimiter({
+            windowMs: 60 * 1000,
+            limit: 2,
+          }),
+        });
 
-      const connectRes = await request(app)
-        .post("/api/social-accounts/sandbox/connect")
-        .set("Authorization", "Bearer wsA:admin")
-        .send({});
-      const state = new URL(connectRes.body.data.authorizationUrl).searchParams.get(
-        "state"
-      );
+        const fakeState = crypto.randomBytes(32).toString("hex");
+        const cb1 = await request(app).get(
+          `/api/social-accounts/sandbox/callback?state=${fakeState}&code=c1`
+        );
+        const cb2 = await request(app).get(
+          `/api/social-accounts/sandbox/callback?state=${fakeState}&code=c2`
+        );
+        const cb3 = await request(app).get(
+          `/api/social-accounts/sandbox/callback?state=${fakeState}&code=c3`
+        );
+        expect(cb1.status).toBe(400);
+        expect(cb2.status).toBe(400);
+        expect(cb3.status).toBe(429);
+        expect(cb3.body.code).toBe(ERROR_CODES.RATE_LIMITED);
 
-      const deniedRes = await request(app).get(
-        `/api/social-accounts/sandbox/callback?state=${state}&error=access_denied&error_description=Sensitive+raw+reason`
-      );
-      expect(deniedRes.status).toBe(401);
-      expect(deniedRes.body).toEqual({
-        success: false,
-        code: ERROR_CODES.PROVIDER_AUTH_FAILED,
-        message: SAFE_ERROR_MESSAGES[ERROR_CODES.PROVIDER_AUTH_FAILED],
-        platform: "sandbox",
-        retryable: false,
+        const c1 = await request(app)
+          .post("/api/social-accounts/sandbox/connect")
+          .set("Authorization", "Bearer wsA:admin");
+        const c2 = await request(app)
+          .post("/api/social-accounts/sandbox/connect")
+          .set("Authorization", "Bearer wsA:admin");
+        const c3 = await request(app)
+          .post("/api/social-accounts/sandbox/connect")
+          .set("Authorization", "Bearer wsA:admin");
+        expect(c1.status).toBe(201);
+        expect(c2.status).toBe(201);
+        expect(c3.status).toBe(429);
+        expect(c3.body.code).toBe(ERROR_CODES.RATE_LIMITED);
       });
-      expect(JSON.stringify(deniedRes.body)).not.toContain("Sensitive");
-
-      // Replaying the consumed denied state fails with INVALID_GRANT
-      const replayRes = await request(app).get(
-        `/api/social-accounts/sandbox/callback?state=${state}&code=any_code`
-      );
-      expect(replayRes.status).toBe(400);
-      expect(replayRes.body.code).toBe(ERROR_CODES.INVALID_GRANT);
     });
-  });
 
-  describe("8. Callback and connect rate limiting", () => {
-    test("enforces rate limiting on OAuth callback and connection initiation endpoints", async () => {
-      const { app } = buildIntegratedApp({
-        connectRateLimiter: createConnectRateLimiter({
-          windowMs: 60 * 1000,
-          limit: 2,
-        }),
-        callbackRateLimiter: createCallbackRateLimiter({
-          windowMs: 60 * 1000,
-          limit: 2,
-        }),
-      });
+    describe("10. Workspace isolation", () => {
+      test("prevents Workspace B from viewing, refreshing, checking health, or disconnecting Workspace A accounts", async () => {
+        const { app, sandboxAdapter } = buildIntegratedApp();
 
-      const fakeState = crypto.randomBytes(32).toString("hex");
-      const cb1 = await request(app).get(
-        `/api/social-accounts/sandbox/callback?state=${fakeState}&code=c1`
-      );
-      const cb2 = await request(app).get(
-        `/api/social-accounts/sandbox/callback?state=${fakeState}&code=c2`
-      );
-      const cb3 = await request(app).get(
-        `/api/social-accounts/sandbox/callback?state=${fakeState}&code=c3`
-      );
-      expect(cb1.status).toBe(400);
-      expect(cb2.status).toBe(400);
-      expect(cb3.status).toBe(429);
-      expect(cb3.body.code).toBe(ERROR_CODES.RATE_LIMITED);
+        const { callbackRes } = await connectSandboxAccountViaHttp({
+          app,
+          sandboxAdapter,
+          auth: "Bearer wsA:admin",
+        });
+        const wsAAccountId = callbackRes.body.data._id;
 
-      const c1 = await request(app)
-        .post("/api/social-accounts/sandbox/connect")
-        .set("Authorization", "Bearer wsA:admin");
-      const c2 = await request(app)
-        .post("/api/social-accounts/sandbox/connect")
-        .set("Authorization", "Bearer wsA:admin");
-      const c3 = await request(app)
-        .post("/api/social-accounts/sandbox/connect")
-        .set("Authorization", "Bearer wsA:admin");
-      expect(c1.status).toBe(201);
-      expect(c2.status).toBe(201);
-      expect(c3.status).toBe(429);
-      expect(c3.body.code).toBe(ERROR_CODES.RATE_LIMITED);
-    });
-  });
-
-  describe("10. Workspace isolation", () => {
-    test("prevents Workspace B from viewing, refreshing, checking health, or disconnecting Workspace A accounts", async () => {
-      const { app, sandboxAdapter } = buildIntegratedApp();
-
-      const { callbackRes } = await connectSandboxAccountViaHttp({
-        app,
-        sandboxAdapter,
-        auth: "Bearer wsA:admin",
-      });
-      const wsAAccountId = callbackRes.body.data._id;
-
-      // Workspace B list returns empty array
-      const listB = await request(app)
-        .get("/api/social-accounts")
-        .set("Authorization", "Bearer wsB:admin");
-      expect(listB.status).toBe(200);
-      expect(listB.body.data).toEqual([]);
-
-      // All direct ID accesses from Workspace B return 404 ACCOUNT_NOT_FOUND
-      for (const [method, path] of [
-        ["get", `/api/social-accounts/${wsAAccountId}`],
-        ["post", `/api/social-accounts/${wsAAccountId}/refresh`],
-        ["get", `/api/social-accounts/${wsAAccountId}/health`],
-        ["delete", `/api/social-accounts/${wsAAccountId}`],
-      ]) {
-        const res = await request(app)
-          [method](path)
+        // Workspace B list returns empty array
+        const listB = await request(app)
+          .get("/api/social-accounts")
           .set("Authorization", "Bearer wsB:admin");
-        expect(res.status).toBe(404);
-        expect(res.body.code).toBe(ERROR_CODES.ACCOUNT_NOT_FOUND);
-      }
+        expect(listB.status).toBe(200);
+        expect(listB.body.data).toEqual([]);
 
-      // Workspace A account remains connected and untouched
-      const getA = await request(app)
-        .get(`/api/social-accounts/${wsAAccountId}`)
-        .set("Authorization", "Bearer wsA:viewer");
-      expect(getA.status).toBe(200);
-      expect(getA.body.data.status).toBe("connected");
-    });
-  });
+        // All direct ID accesses from Workspace B return 404 ACCOUNT_NOT_FOUND
+        for (const [method, path] of [
+          ["get", `/api/social-accounts/${wsAAccountId}`],
+          ["post", `/api/social-accounts/${wsAAccountId}/refresh`],
+          ["get", `/api/social-accounts/${wsAAccountId}/health`],
+          ["delete", `/api/social-accounts/${wsAAccountId}`],
+        ]) {
+          const res = await request(app)
+          [method](path)
+            .set("Authorization", "Bearer wsB:admin");
+          expect(res.status).toBe(404);
+          expect(res.body.code).toBe(ERROR_CODES.ACCOUNT_NOT_FOUND);
+        }
 
-  describe("12. Server-owned callback URL generation with and without explicit env config", () => {
-    test("generates /api/social-accounts/:platform/callback by default in development/test", async () => {
-      const { app } = buildIntegratedApp({ env: { NODE_ENV: "development" } });
-
-      const res = await request(app)
-        .post("/api/social-accounts/sandbox/connect")
-        .set("Authorization", "Bearer wsA:admin");
-
-      expect(res.status).toBe(201);
-      const parsed = new URL(res.body.data.authorizationUrl);
-      expect(parsed.searchParams.get("redirect_uri")).toBe(
-        "http://localhost:5000/api/social-accounts/sandbox/callback"
-      );
+        // Workspace A account remains connected and untouched
+        const getA = await request(app)
+          .get(`/api/social-accounts/${wsAAccountId}`)
+          .set("Authorization", "Bearer wsA:viewer");
+        expect(getA.status).toBe(200);
+        expect(getA.body.data.status).toBe("connected");
+      });
     });
 
-    test("uses explicit OAUTH_CALLBACK_BASE_URL in production and fails closed when missing", async () => {
-      const { app: configuredProdApp } = buildIntegratedApp({
-        env: {
-          NODE_ENV: "production",
-          OAUTH_CALLBACK_BASE_URL: "https://api.omnipost.app/api/social-accounts",
-        },
+    describe("12. Server-owned callback URL generation with and without explicit env config", () => {
+      test("generates /api/social-accounts/:platform/callback by default in development/test", async () => {
+        const { app } = buildIntegratedApp({ env: { NODE_ENV: "development" } });
+
+        const res = await request(app)
+          .post("/api/social-accounts/sandbox/connect")
+          .set("Authorization", "Bearer wsA:admin");
+
+        expect(res.status).toBe(201);
+        const parsed = new URL(res.body.data.authorizationUrl);
+        expect(parsed.searchParams.get("redirect_uri")).toBe(
+          "http://localhost:5000/api/social-accounts/sandbox/callback"
+        );
       });
 
-      const okRes = await request(configuredProdApp)
-        .post("/api/social-accounts/sandbox/connect")
-        .set("Authorization", "Bearer wsA:admin");
+      test("uses explicit OAUTH_CALLBACK_BASE_URL in production and fails closed when missing", async () => {
+        const { app: configuredProdApp } = buildIntegratedApp({
+          env: {
+            NODE_ENV: "production",
+            OAUTH_CALLBACK_BASE_URL: "https://api.omnipost.app/api/social-accounts",
+          },
+        });
 
-      expect(okRes.status).toBe(201);
-      const parsed = new URL(okRes.body.data.authorizationUrl);
-      expect(parsed.searchParams.get("redirect_uri")).toBe(
-        "https://api.omnipost.app/api/social-accounts/sandbox/callback"
-      );
+        const okRes = await request(configuredProdApp)
+          .post("/api/social-accounts/sandbox/connect")
+          .set("Authorization", "Bearer wsA:admin");
 
-      const { app: unconfiguredProdApp } = buildIntegratedApp({
-        env: { NODE_ENV: "production" },
+        expect(okRes.status).toBe(201);
+        const parsed = new URL(okRes.body.data.authorizationUrl);
+        expect(parsed.searchParams.get("redirect_uri")).toBe(
+          "https://api.omnipost.app/api/social-accounts/sandbox/callback"
+        );
+
+        const { app: unconfiguredProdApp } = buildIntegratedApp({
+          env: { NODE_ENV: "production" },
+        });
+
+        const failRes = await request(unconfiguredProdApp)
+          .post("/api/social-accounts/sandbox/connect")
+          .set("Authorization", "Bearer wsA:admin");
+
+        expect(failRes.status).toBe(503);
+        expect(failRes.body.code).toBe(ERROR_CODES.PROVIDER_NOT_CONFIGURED);
       });
-
-      const failRes = await request(unconfiguredProdApp)
-        .post("/api/social-accounts/sandbox/connect")
-        .set("Authorization", "Bearer wsA:admin");
-
-      expect(failRes.status).toBe(503);
-      expect(failRes.body.code).toBe(ERROR_CODES.PROVIDER_NOT_CONFIGURED);
     });
   });
 });
