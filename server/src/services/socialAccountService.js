@@ -556,6 +556,196 @@ function createSocialAccountService({
     return uniqueIds.map((id) => accountsById.get(id)).filter(Boolean);
   }
 
+  function sanitizeValidatedTargetAccount(account) {
+    const sanitized = { ...account };
+    delete sanitized.lastError;
+    delete sanitized.encryptedAccessToken;
+    delete sanitized.encryptedRefreshToken;
+    delete sanitized.__v;
+    return sanitized;
+  }
+
+  function createInvalidTargetEntry(
+    accountId,
+    reason,
+    { status = null, platform = null } = {}
+  ) {
+    return {
+      accountId,
+      reason,
+      message: SAFE_ERROR_MESSAGES[reason],
+      status,
+      platform,
+    };
+  }
+
+  async function validateTargetAccounts({
+    workspaceId,
+    accountIds,
+    requirePublishable = true,
+  } = {}) {
+    if (typeof requirePublishable !== "boolean") {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "requirePublishable must be a boolean",
+      });
+    }
+
+    assertValidObjectId(workspaceId, "workspaceId");
+
+    if (!Array.isArray(accountIds) || accountIds.length === 0) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "accountIds must be a non-empty array",
+      });
+    }
+
+    const foundAccounts = await getAccountsByIds({ workspaceId, accountIds });
+
+    const uniqueIds = [];
+    const seen = new Set();
+    for (const accountId of accountIds) {
+      const normalizedId = accountId.toString().toLowerCase();
+      if (!seen.has(normalizedId)) {
+        seen.add(normalizedId);
+        uniqueIds.push(normalizedId);
+      }
+    }
+
+    const foundById = new Map();
+    for (const account of foundAccounts) {
+      foundById.set(account._id.toString().toLowerCase(), account);
+    }
+
+    const validAccounts = [];
+    const invalidAccounts = [];
+    const nowMs = now();
+
+    for (const accountId of uniqueIds) {
+      const account = foundById.get(accountId);
+
+      if (!account) {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.ACCOUNT_NOT_FOUND)
+        );
+        continue;
+      }
+
+      if (!requirePublishable) {
+        validAccounts.push(sanitizeValidatedTargetAccount(account));
+        continue;
+      }
+
+      const meta = { status: account.status, platform: account.platform };
+
+      if (account.status === "disconnected") {
+        invalidAccounts.push(
+          createInvalidTargetEntry(
+            accountId,
+            ERROR_CODES.ACCOUNT_DISCONNECTED,
+            meta
+          )
+        );
+        continue;
+      }
+
+      if (account.status === "revoked") {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.TOKEN_REVOKED, meta)
+        );
+        continue;
+      }
+
+      if (account.status === "expired") {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.TOKEN_EXPIRED, meta)
+        );
+        continue;
+      }
+
+      if (account.status === "error") {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.PROVIDER_ERROR, meta)
+        );
+        continue;
+      }
+
+      if (account.status !== "connected" && account.status !== "expiring") {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.PROVIDER_ERROR, meta)
+        );
+        continue;
+      }
+
+      if (!registry.has(account.platform)) {
+        invalidAccounts.push(
+          createInvalidTargetEntry(
+            accountId,
+            ERROR_CODES.ADAPTER_NOT_REGISTERED,
+            meta
+          )
+        );
+        continue;
+      }
+
+      const adapter = registry.get(account.platform);
+
+      if (
+        typeof adapter.isConfigured === "function" &&
+        !adapter.isConfigured(env)
+      ) {
+        invalidAccounts.push(
+          createInvalidTargetEntry(
+            accountId,
+            ERROR_CODES.PROVIDER_NOT_CONFIGURED,
+            meta
+          )
+        );
+        continue;
+      }
+
+      const capabilities = adapter.getCapabilities();
+
+      if (capabilities?.publishing?.supportsPublishing === false) {
+        invalidAccounts.push(
+          createInvalidTargetEntry(
+            accountId,
+            ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+            meta
+          )
+        );
+        continue;
+      }
+
+      const expiresAtMs =
+        account.tokenExpiresAt instanceof Date
+          ? account.tokenExpiresAt.getTime()
+          : typeof account.tokenExpiresAt === "string"
+            ? Date.parse(account.tokenExpiresAt)
+            : null;
+      const isPastExpiry =
+        expiresAtMs !== null &&
+        !Number.isNaN(expiresAtMs) &&
+        expiresAtMs <= nowMs;
+
+      if (isPastExpiry && !capabilities?.oauth?.supportsRefreshToken) {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.TOKEN_EXPIRED, meta)
+        );
+        continue;
+      }
+
+      validAccounts.push(sanitizeValidatedTargetAccount(account));
+    }
+
+    return {
+      valid: invalidAccounts.length === 0,
+      requestedCount: uniqueIds.length,
+      validAccounts,
+      invalidAccounts,
+    };
+  }
+
   async function executeRefresh({ workspaceId, accountId }) {
     const account = await SocialAccountModel.findOne({
       _id: accountId,
@@ -1035,6 +1225,7 @@ function createSocialAccountService({
     listWorkspaceAccounts,
     getWorkspaceAccount,
     getAccountsByIds,
+    validateTargetAccounts,
     refreshAccountToken,
     checkAccountHealth,
     disconnectAccount,

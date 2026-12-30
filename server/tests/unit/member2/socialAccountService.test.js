@@ -27,6 +27,7 @@ const {
   MAX_ACCOUNT_BATCH_SIZE,
   createSocialAccountService,
   getAccountsByIds: defaultGetAccountsByIds,
+  validateTargetAccounts: defaultValidateTargetAccounts,
 } = require("../../../src/services/socialAccountService");
 
 /**
@@ -1677,6 +1678,739 @@ describe("Member 2 - Social Account Orchestration Service", () => {
       expect(serialized).not.toContain("v1:");
       expect(serialized).not.toContain("sbx_at_");
       expect(serialized).not.toContain("sbx_rt_");
+    });
+  });
+
+  describe("validateTargetAccounts()", () => {
+    async function seedWorkspaceAccount({
+      workspaceId,
+      userId = new mongoose.Types.ObjectId(),
+      platform = "sandbox",
+      platformAccountId = `acc_${crypto.randomBytes(6).toString("hex")}`,
+      accountName = "Test Social Account",
+      status = "connected",
+      tokenExpiresAt = new Date(currentTime + 60 * 60 * 1000),
+      lastError = null,
+      withTokens = true,
+    }) {
+      const doc = new MockSocialAccount({
+        workspaceId,
+        connectedBy: userId,
+        platform,
+        platformAccountId,
+        accountName,
+        accountType: platform === "sandbox" ? "sandbox" : "page",
+        status,
+        tokenExpiresAt,
+        lastError,
+        isMock: platform === "sandbox",
+      });
+
+      if (withTokens) {
+        doc.setTokens({
+          accessToken: `sbx_at_${crypto.randomBytes(16).toString("hex")}`,
+          refreshToken: `sbx_rt_${crypto.randomBytes(16).toString("hex")}`,
+        });
+      }
+
+      await doc.save();
+      return doc.toJSON();
+    }
+
+    function createCustomTestAdapter({
+      platform,
+      requiredEnvVars = [],
+      supportsRefreshToken = false,
+      supportsPublishing = undefined,
+    }) {
+      const baseCaps = createPlatformCapabilities({
+        platform,
+        displayName: platform.toUpperCase(),
+        isSandbox: false,
+        oauth: {
+          requiresPkce: false,
+          supportsRefreshToken,
+          supportsTokenRevocation: false,
+          supportsMultipleAccounts: false,
+        },
+        health: {
+          supportsHealthCheck: true,
+        },
+      });
+
+      const capabilities =
+        supportsPublishing === undefined
+          ? baseCaps
+          : Object.freeze({
+              ...baseCaps,
+              publishing: Object.freeze({
+                ...baseCaps.publishing,
+                supportsPublishing,
+              }),
+            });
+
+      class CustomAdapter extends BasePlatformAdapter {
+        constructor() {
+          super({ platform, requiredEnvVars });
+        }
+        async getAuthorizationUrl() {
+          return normalizeAuthorizationUrlResult({
+            authorizationUrl: `https://${platform}.example.com/oauth`,
+          });
+        }
+        async exchangeCodeForTokens() {
+          return normalizeTokenExchangeResult({ accessToken: "tok" });
+        }
+        async fetchAccountProfile() {
+          return normalizeAccountProfileResult({
+            platformAccountId: "ext_1",
+            accountName: "Ext",
+          });
+        }
+        async checkHealth() {
+          return normalizeHealthCheckResult({
+            healthy: true,
+            status: "connected",
+          });
+        }
+        getCapabilities() {
+          return capabilities;
+        }
+      }
+
+      if (supportsRefreshToken) {
+        CustomAdapter.prototype.refreshAccessToken = async function () {
+          return normalizeTokenRefreshResult({ accessToken: "tok2" });
+        };
+      }
+
+      return new CustomAdapter();
+    }
+
+    test("should expose validateTargetAccounts on factory instances and default module exports", () => {
+      expect(typeof service.validateTargetAccounts).toBe("function");
+      expect(typeof defaultValidateTargetAccounts).toBe("function");
+    });
+
+    test("should validate connected and expiring Sandbox accounts in first-seen order", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const { connected: acc1 } = await connectSandboxAccount({
+        workspaceId,
+        accountId: "sandbox_acc_1",
+      });
+      const { connected: acc2 } = await connectSandboxAccount({
+        workspaceId,
+        accountId: "sandbox_acc_2",
+      });
+
+      // Mark acc2 as expiring (still publishable)
+      MockSocialAccount._docs.get(acc2._id.toString()).status = "expiring";
+
+      const result = await service.validateTargetAccounts({
+        workspaceId,
+        accountIds: [acc2._id.toString(), acc1._id.toString()],
+      });
+
+      expect(result.valid).toBe(true);
+      expect(result.requestedCount).toBe(2);
+      expect(result.invalidAccounts).toEqual([]);
+      expect(result.validAccounts).toHaveLength(2);
+      expect(result.validAccounts[0]._id.toString()).toBe(acc2._id.toString());
+      expect(result.validAccounts[0].status).toBe("expiring");
+      expect(result.validAccounts[1]._id.toString()).toBe(acc1._id.toString());
+      expect(result.validAccounts[1].status).toBe("connected");
+    });
+
+    test("should classify mixed valid and invalid batches with exact safe error codes and never infer TOKEN_PERSISTENCE_FAILED from lastError text", async () => {
+      const workspaceA = new mongoose.Types.ObjectId();
+      const workspaceB = new mongoose.Types.ObjectId();
+      const missingId = new mongoose.Types.ObjectId().toString();
+
+      const validConnected = await seedWorkspaceAccount({
+        workspaceId: workspaceA,
+        status: "connected",
+      });
+      const disconnected = await seedWorkspaceAccount({
+        workspaceId: workspaceA,
+        status: "disconnected",
+        withTokens: false,
+      });
+      const revoked = await seedWorkspaceAccount({
+        workspaceId: workspaceA,
+        status: "revoked",
+      });
+      const expired = await seedWorkspaceAccount({
+        workspaceId: workspaceA,
+        status: "expired",
+      });
+      const errorWithPersistenceText = await seedWorkspaceAccount({
+        workspaceId: workspaceA,
+        status: "error",
+        // Even if lastError matches TOKEN_PERSISTENCE_FAILED text, must default to PROVIDER_ERROR
+        lastError: SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_PERSISTENCE_FAILED],
+      });
+      const foreignAccount = await seedWorkspaceAccount({
+        workspaceId: workspaceB,
+        platform: "facebook",
+        status: "connected",
+      });
+
+      const result = await service.validateTargetAccounts({
+        workspaceId: workspaceA,
+        accountIds: [
+          disconnected._id.toString(),
+          validConnected._id.toString(),
+          revoked._id.toString(),
+          missingId,
+          expired._id.toString(),
+          foreignAccount._id.toString(),
+          errorWithPersistenceText._id.toString(),
+        ],
+      });
+
+      expect(result.valid).toBe(false);
+      expect(result.requestedCount).toBe(7);
+      expect(result.validAccounts).toHaveLength(1);
+      expect(result.validAccounts[0]._id.toString()).toBe(
+        validConnected._id.toString()
+      );
+
+      expect(result.invalidAccounts).toEqual([
+        {
+          accountId: disconnected._id.toString(),
+          reason: ERROR_CODES.ACCOUNT_DISCONNECTED,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.ACCOUNT_DISCONNECTED],
+          status: "disconnected",
+          platform: "sandbox",
+        },
+        {
+          accountId: revoked._id.toString(),
+          reason: ERROR_CODES.TOKEN_REVOKED,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_REVOKED],
+          status: "revoked",
+          platform: "sandbox",
+        },
+        {
+          accountId: missingId,
+          reason: ERROR_CODES.ACCOUNT_NOT_FOUND,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.ACCOUNT_NOT_FOUND],
+          status: null,
+          platform: null,
+        },
+        {
+          accountId: expired._id.toString(),
+          reason: ERROR_CODES.TOKEN_EXPIRED,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_EXPIRED],
+          status: "expired",
+          platform: "sandbox",
+        },
+        {
+          accountId: foreignAccount._id.toString(),
+          reason: ERROR_CODES.ACCOUNT_NOT_FOUND,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.ACCOUNT_NOT_FOUND],
+          status: null,
+          platform: null,
+        },
+        {
+          accountId: errorWithPersistenceText._id.toString(),
+          reason: ERROR_CODES.PROVIDER_ERROR,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.PROVIDER_ERROR],
+          status: "error",
+          platform: "sandbox",
+        },
+      ]);
+    });
+
+    test("should produce identical ACCOUNT_NOT_FOUND responses with null status and platform for missing and foreign-workspace accounts", async () => {
+      const workspaceA = new mongoose.Types.ObjectId();
+      const workspaceB = new mongoose.Types.ObjectId();
+      const missingId = new mongoose.Types.ObjectId().toString();
+
+      const foreign = await seedWorkspaceAccount({
+        workspaceId: workspaceB,
+        platform: "linkedin",
+        status: "revoked",
+      });
+
+      const result = await service.validateTargetAccounts({
+        workspaceId: workspaceA,
+        accountIds: [missingId, foreign._id.toString()],
+      });
+
+      expect(result.valid).toBe(false);
+      expect(result.validAccounts).toEqual([]);
+      expect(result.invalidAccounts).toHaveLength(2);
+
+      const [missingEntry, foreignEntry] = result.invalidAccounts;
+      expect(missingEntry).toEqual({
+        accountId: missingId,
+        reason: ERROR_CODES.ACCOUNT_NOT_FOUND,
+        message: SAFE_ERROR_MESSAGES[ERROR_CODES.ACCOUNT_NOT_FOUND],
+        status: null,
+        platform: null,
+      });
+      expect(foreignEntry).toEqual({
+        accountId: foreign._id.toString(),
+        reason: ERROR_CODES.ACCOUNT_NOT_FOUND,
+        message: SAFE_ERROR_MESSAGES[ERROR_CODES.ACCOUNT_NOT_FOUND],
+        status: null,
+        platform: null,
+      });
+    });
+
+    test("should accept all existing workspace-owned accounts regardless of status when requirePublishable is false", async () => {
+      const workspaceA = new mongoose.Types.ObjectId();
+      const workspaceB = new mongoose.Types.ObjectId();
+      const missingId = new mongoose.Types.ObjectId().toString();
+
+      const disconnected = await seedWorkspaceAccount({
+        workspaceId: workspaceA,
+        status: "disconnected",
+        withTokens: false,
+      });
+      const revoked = await seedWorkspaceAccount({
+        workspaceId: workspaceA,
+        status: "revoked",
+      });
+      const expired = await seedWorkspaceAccount({
+        workspaceId: workspaceA,
+        status: "expired",
+      });
+      const errored = await seedWorkspaceAccount({
+        workspaceId: workspaceA,
+        status: "error",
+      });
+      const foreign = await seedWorkspaceAccount({
+        workspaceId: workspaceB,
+        status: "connected",
+      });
+
+      const okResult = await service.validateTargetAccounts({
+        workspaceId: workspaceA,
+        accountIds: [
+          disconnected._id.toString(),
+          revoked._id.toString(),
+          expired._id.toString(),
+          errored._id.toString(),
+        ],
+        requirePublishable: false,
+      });
+
+      expect(okResult.valid).toBe(true);
+      expect(okResult.requestedCount).toBe(4);
+      expect(okResult.validAccounts).toHaveLength(4);
+      expect(okResult.invalidAccounts).toEqual([]);
+
+      // Still rejects missing and foreign-workspace IDs when requirePublishable is false
+      const mixedResult = await service.validateTargetAccounts({
+        workspaceId: workspaceA,
+        accountIds: [
+          disconnected._id.toString(),
+          missingId,
+          foreign._id.toString(),
+        ],
+        requirePublishable: false,
+      });
+
+      expect(mixedResult.valid).toBe(false);
+      expect(mixedResult.requestedCount).toBe(3);
+      expect(mixedResult.validAccounts).toHaveLength(1);
+      expect(mixedResult.invalidAccounts).toEqual([
+        {
+          accountId: missingId,
+          reason: ERROR_CODES.ACCOUNT_NOT_FOUND,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.ACCOUNT_NOT_FOUND],
+          status: null,
+          platform: null,
+        },
+        {
+          accountId: foreign._id.toString(),
+          reason: ERROR_CODES.ACCOUNT_NOT_FOUND,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.ACCOUNT_NOT_FOUND],
+          status: null,
+          platform: null,
+        },
+      ]);
+    });
+
+    test("should deduplicate repeated IDs while preserving first-seen order and counting unique requested IDs", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+      const missingId = new mongoose.Types.ObjectId().toString();
+
+      const acc1 = await seedWorkspaceAccount({
+        workspaceId,
+        status: "connected",
+      });
+      const acc2 = await seedWorkspaceAccount({
+        workspaceId,
+        status: "disconnected",
+        withTokens: false,
+      });
+
+      const id1 = acc1._id.toString();
+      const id2 = acc2._id.toString();
+
+      const result = await service.validateTargetAccounts({
+        workspaceId,
+        accountIds: [
+          id2,
+          id1.toUpperCase(),
+          missingId.toUpperCase(),
+          new mongoose.Types.ObjectId(id2),
+          id1,
+          missingId,
+        ],
+      });
+
+      expect(result.valid).toBe(false);
+      expect(result.requestedCount).toBe(3);
+      expect(result.validAccounts.map((a) => a._id.toString())).toEqual([id1]);
+      expect(result.invalidAccounts.map((a) => a.accountId)).toEqual([
+        id2.toLowerCase(),
+        missingId.toLowerCase(),
+      ]);
+    });
+
+    test("should reject unregistered adapters, unconfigured adapters, and publishing capability opt-outs", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      // Register: facebook (unconfigured), instagram (configured, supportsPublishing: false)
+      // Leave: x (unregistered)
+      registry.register(
+        createCustomTestAdapter({
+          platform: "facebook",
+          requiredEnvVars: ["META_APP_ID", "META_APP_SECRET"],
+        })
+      );
+      registry.register(
+        createCustomTestAdapter({
+          platform: "instagram",
+          requiredEnvVars: [],
+          supportsPublishing: false,
+        })
+      );
+
+      const unregisteredAcc = await seedWorkspaceAccount({
+        workspaceId,
+        platform: "x",
+        status: "connected",
+      });
+      const unconfiguredAcc = await seedWorkspaceAccount({
+        workspaceId,
+        platform: "facebook",
+        status: "connected",
+      });
+      const nonPublishableAcc = await seedWorkspaceAccount({
+        workspaceId,
+        platform: "instagram",
+        status: "connected",
+      });
+
+      const result = await service.validateTargetAccounts({
+        workspaceId,
+        accountIds: [
+          unregisteredAcc._id.toString(),
+          unconfiguredAcc._id.toString(),
+          nonPublishableAcc._id.toString(),
+        ],
+      });
+
+      expect(result.valid).toBe(false);
+      expect(result.validAccounts).toEqual([]);
+      expect(result.invalidAccounts).toEqual([
+        {
+          accountId: unregisteredAcc._id.toString(),
+          reason: ERROR_CODES.ADAPTER_NOT_REGISTERED,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.ADAPTER_NOT_REGISTERED],
+          status: "connected",
+          platform: "x",
+        },
+        {
+          accountId: unconfiguredAcc._id.toString(),
+          reason: ERROR_CODES.PROVIDER_NOT_CONFIGURED,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.PROVIDER_NOT_CONFIGURED],
+          status: "connected",
+          platform: "facebook",
+        },
+        {
+          accountId: nonPublishableAcc._id.toString(),
+          reason: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.CAPABILITY_NOT_SUPPORTED],
+          status: "connected",
+          platform: "instagram",
+        },
+      ]);
+    });
+
+    test("should reject past tokenExpiresAt only when the adapter does not support refresh tokens", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      // linkedin: configured, supportsRefreshToken: false
+      registry.register(
+        createCustomTestAdapter({
+          platform: "linkedin",
+          requiredEnvVars: [],
+          supportsRefreshToken: false,
+        })
+      );
+
+      const pastDate = new Date(currentTime - 60 * 1000);
+      const futureDate = new Date(currentTime + 60 * 60 * 1000);
+
+      // Sandbox supportsRefreshToken: true -> past tokenExpiresAt with status "connected" remains publishable
+      const refreshablePast = await seedWorkspaceAccount({
+        workspaceId,
+        platform: "sandbox",
+        status: "connected",
+        tokenExpiresAt: pastDate,
+      });
+
+      // LinkedIn supportsRefreshToken: false -> past tokenExpiresAt must be rejected with TOKEN_EXPIRED
+      const nonRefreshablePast = await seedWorkspaceAccount({
+        workspaceId,
+        platform: "linkedin",
+        status: "connected",
+        tokenExpiresAt: pastDate,
+      });
+
+      // LinkedIn with future tokenExpiresAt remains valid
+      const nonRefreshableFuture = await seedWorkspaceAccount({
+        workspaceId,
+        platform: "linkedin",
+        status: "connected",
+        tokenExpiresAt: futureDate,
+      });
+
+      const result = await service.validateTargetAccounts({
+        workspaceId,
+        accountIds: [
+          refreshablePast._id.toString(),
+          nonRefreshablePast._id.toString(),
+          nonRefreshableFuture._id.toString(),
+        ],
+      });
+
+      expect(result.valid).toBe(false);
+      expect(result.requestedCount).toBe(3);
+      expect(result.validAccounts.map((a) => a._id.toString())).toEqual([
+        refreshablePast._id.toString(),
+        nonRefreshableFuture._id.toString(),
+      ]);
+      expect(result.invalidAccounts).toEqual([
+        {
+          accountId: nonRefreshablePast._id.toString(),
+          reason: ERROR_CODES.TOKEN_EXPIRED,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_EXPIRED],
+          status: "connected",
+          platform: "linkedin",
+        },
+      ]);
+    });
+
+    test("should reject empty accountIds, invalid arguments, non-boolean requirePublishable, and oversized batches before querying the database", async () => {
+      const validWorkspaceId = new mongoose.Types.ObjectId();
+      const validAccountId = new mongoose.Types.ObjectId().toString();
+      const findSpy = jest.spyOn(MockSocialAccount, "find");
+
+      // Non-boolean requirePublishable
+      for (const badFlag of ["true", "false", 1, 0, null, {}]) {
+        await expect(
+          service.validateTargetAccounts({
+            workspaceId: validWorkspaceId,
+            accountIds: [validAccountId],
+            requirePublishable: badFlag,
+          })
+        ).rejects.toMatchObject({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          statusCode: 400,
+        });
+      }
+
+      // Empty array and non-arrays
+      for (const badAccountIds of [
+        [],
+        undefined,
+        null,
+        validAccountId,
+        { $ne: null },
+      ]) {
+        await expect(
+          service.validateTargetAccounts({
+            workspaceId: validWorkspaceId,
+            accountIds: badAccountIds,
+          })
+        ).rejects.toMatchObject({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          statusCode: 400,
+        });
+      }
+
+      // Invalid workspaceId
+      for (const badWorkspaceId of [undefined, null, "bad-id", { $ne: null }]) {
+        await expect(
+          service.validateTargetAccounts({
+            workspaceId: badWorkspaceId,
+            accountIds: [validAccountId],
+          })
+        ).rejects.toMatchObject({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          statusCode: 400,
+        });
+      }
+
+      // Invalid element in accountIds
+      await expect(
+        service.validateTargetAccounts({
+          workspaceId: validWorkspaceId,
+          accountIds: [validAccountId, { $ne: null }],
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        statusCode: 400,
+      });
+
+      // Oversized batch (> MAX_ACCOUNT_BATCH_SIZE)
+      const oversized = Array.from(
+        { length: MAX_ACCOUNT_BATCH_SIZE + 1 },
+        () => new mongoose.Types.ObjectId().toString()
+      );
+      await expect(
+        service.validateTargetAccounts({
+          workspaceId: validWorkspaceId,
+          accountIds: oversized,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        statusCode: 400,
+      });
+
+      expect(findSpy).not.toHaveBeenCalled();
+
+      // Exact limit (100) is accepted
+      const exactResult = await service.validateTargetAccounts({
+        workspaceId: validWorkspaceId,
+        accountIds: oversized.slice(0, MAX_ACCOUNT_BATCH_SIZE),
+      });
+      expect(exactResult.valid).toBe(false);
+      expect(exactResult.requestedCount).toBe(MAX_ACCOUNT_BATCH_SIZE);
+      expect(exactResult.invalidAccounts).toHaveLength(MAX_ACCOUNT_BATCH_SIZE);
+      expect(findSpy).toHaveBeenCalledTimes(1);
+    });
+
+    test("should never expose tokens, encrypted credentials, raw errors, or __v in validation results", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const validAcc = await seedWorkspaceAccount({
+        workspaceId,
+        status: "connected",
+      });
+      const errorAcc = await seedWorkspaceAccount({
+        workspaceId,
+        status: "error",
+        lastError: "Raw sensitive provider secret_xyz_token_leak",
+      });
+
+      const result = await service.validateTargetAccounts({
+        workspaceId,
+        accountIds: [validAcc._id.toString(), errorAcc._id.toString()],
+      });
+
+      expect(result.valid).toBe(false);
+      expect(result.validAccounts).toHaveLength(1);
+      expect(result.validAccounts[0]).not.toHaveProperty("encryptedAccessToken");
+      expect(result.validAccounts[0]).not.toHaveProperty("encryptedRefreshToken");
+      expect(result.validAccounts[0]).not.toHaveProperty("accessToken");
+      expect(result.validAccounts[0]).not.toHaveProperty("refreshToken");
+      expect(result.validAccounts[0]).not.toHaveProperty("__v");
+
+      const serialized = JSON.stringify(result);
+      expect(serialized).not.toContain("v1:");
+      expect(serialized).not.toContain("sbx_at_");
+      expect(serialized).not.toContain("sbx_rt_");
+      expect(serialized).not.toContain("secret_xyz_token_leak");
+    });
+
+    test("should never return lastError in validAccounts regardless of requirePublishable while preserving legitimate fields", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const connectedWithLastError = await seedWorkspaceAccount({
+        workspaceId,
+        accountName: "Connected Account",
+        status: "connected",
+        lastError: "Raw connected diagnostic secret_connected_leak_456",
+      });
+      const erroredWithLastError = await seedWorkspaceAccount({
+        workspaceId,
+        accountName: "Errored Account",
+        status: "error",
+        lastError: "Raw provider failure secret_errored_leak_789",
+      });
+
+      // Case A: requirePublishable: true -> connected account accepted, lastError stripped; errored account in invalidAccounts with safe keys only
+      const publishableRes = await service.validateTargetAccounts({
+        workspaceId,
+        accountIds: [
+          connectedWithLastError._id.toString(),
+          erroredWithLastError._id.toString(),
+        ],
+        requirePublishable: true,
+      });
+
+      expect(publishableRes.valid).toBe(false);
+      expect(publishableRes.validAccounts).toHaveLength(1);
+      expect(publishableRes.validAccounts[0]).not.toHaveProperty("lastError");
+      expect(publishableRes.validAccounts[0].accountName).toBe(
+        "Connected Account"
+      );
+      expect(publishableRes.validAccounts[0].status).toBe("connected");
+      expect(publishableRes.validAccounts[0].platform).toBe("sandbox");
+      expect(Object.keys(publishableRes.invalidAccounts[0]).sort()).toEqual([
+        "accountId",
+        "message",
+        "platform",
+        "reason",
+        "status",
+      ]);
+
+      const publishableJson = JSON.stringify(publishableRes);
+      expect(publishableJson).not.toContain("secret_connected_leak_456");
+      expect(publishableJson).not.toContain("secret_errored_leak_789");
+      expect(publishableJson).not.toContain("lastError");
+
+      // Case B: requirePublishable: false -> both accounts accepted, neither exposes lastError
+      const nonPublishableRes = await service.validateTargetAccounts({
+        workspaceId,
+        accountIds: [
+          connectedWithLastError._id.toString(),
+          erroredWithLastError._id.toString(),
+        ],
+        requirePublishable: false,
+      });
+
+      expect(nonPublishableRes.valid).toBe(true);
+      expect(nonPublishableRes.invalidAccounts).toEqual([]);
+      expect(nonPublishableRes.validAccounts).toHaveLength(2);
+
+      for (const account of nonPublishableRes.validAccounts) {
+        expect(account).not.toHaveProperty("lastError");
+        expect(account).not.toHaveProperty("encryptedAccessToken");
+        expect(account).not.toHaveProperty("encryptedRefreshToken");
+        expect(account).not.toHaveProperty("__v");
+      }
+
+      expect(nonPublishableRes.validAccounts[0].accountName).toBe(
+        "Connected Account"
+      );
+      expect(nonPublishableRes.validAccounts[1].accountName).toBe(
+        "Errored Account"
+      );
+      expect(nonPublishableRes.validAccounts[1].status).toBe("error");
+
+      const nonPublishableJson = JSON.stringify(nonPublishableRes);
+      expect(nonPublishableJson).not.toContain("secret_connected_leak_456");
+      expect(nonPublishableJson).not.toContain("secret_errored_leak_789");
+      expect(nonPublishableJson).not.toContain("lastError");
     });
   });
 });
