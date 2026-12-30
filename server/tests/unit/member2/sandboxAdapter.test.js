@@ -64,9 +64,21 @@ describe("Member 2 - Sandbox Platform Adapter", () => {
           supportsHealthCheck: true,
         },
         publishing: {
-          maxTextLength: null,
-          supportedMediaTypes: [],
-          supportsScheduling: null,
+          supportsPublishing: true,
+          supportsTextOnly: true,
+          maxTextLength: 2000,
+          supportedMediaTypes: [
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "image/gif",
+            "video/mp4",
+            "video/webm",
+            "video/quicktime",
+          ],
+          maxMediaCount: 4,
+          supportsScheduling: true,
+          supportsDeletePost: true,
         },
       });
 
@@ -1133,6 +1145,261 @@ describe("Member 2 - Sandbox Platform Adapter", () => {
           process.env.TOKEN_ENCRYPTION_KEY = originalKey;
         }
       }
+    });
+  });
+
+  describe("Task A3.2 - Sandbox publishing and optional post deletion", () => {
+    async function issueSandboxToken(adapter, accountId = "sandbox_acc_1") {
+      const { code } = adapter.issueAuthorizationCode({
+        redirectUri: REDIRECT_URI,
+        accountId,
+      });
+      return adapter.exchangeCodeForTokens({
+        code,
+        redirectUri: REDIRECT_URI,
+      });
+    }
+
+    test("should publish text-only, M4 signed-URL image/video, and scheduled posts with sanitized allowlisted output", async () => {
+      let nowMs = 1_700_000_000_000;
+      const adapter = createSandboxAdapter({ now: () => nowMs });
+      const { accessToken } = await issueSandboxToken(adapter, "sandbox_acc_1");
+
+      // Text-only post
+      const textPost = await adapter.publishPost({
+        accessToken,
+        platformAccountId: "sandbox_acc_1",
+        payload: { text: "Hello from OmniPost Sandbox!" },
+      });
+      expect(textPost).toMatchObject({
+        platform: "sandbox",
+        platformAccountId: "sandbox_acc_1",
+        status: "published",
+        scheduledAt: null,
+        isMock: true,
+      });
+      expect(textPost.platformPostId).toMatch(/^sbx_post_[0-9a-f]{24}$/);
+      expect(textPost.postUrl).toBe(
+        `https://sandbox.omnipost.local/posts/${textPost.platformPostId}`
+      );
+      expect(textPost.publishedAt).toBeInstanceOf(Date);
+
+      // Image & video post using M4 signed media URLs (never exposed in result)
+      const signedImageUrl =
+        "http://localhost:5000/public/media/507f1f77bcf86cd799439011?expires=1700003600&sig=signed_img_secret";
+      const signedVideoUrl =
+        "http://localhost:5000/public/media/507f1f77bcf86cd799439012?expires=1700003600&sig=signed_vid_secret";
+
+      const mediaPost = await adapter.publishPost({
+        accessToken,
+        platformAccountId: "sandbox_acc_1",
+        payload: {
+          text: "Campaign launch with media",
+          media: [
+            { url: signedImageUrl, mimeType: "image/webp", size: 2048 },
+            {
+              url: signedVideoUrl,
+              mimeType: "video/mp4",
+              size: 10240,
+              durationSec: 12.5,
+            },
+          ],
+        },
+      });
+      expect(mediaPost.status).toBe("published");
+      const serializedMediaPost = JSON.stringify(mediaPost);
+      expect(serializedMediaPost).not.toContain(accessToken);
+      expect(serializedMediaPost).not.toContain("signed_img_secret");
+      expect(serializedMediaPost).not.toContain("signed_vid_secret");
+
+      // Scheduled post
+      const scheduledAt = new Date(nowMs + 2 * 60 * 60 * 1000);
+      const scheduledPost = await adapter.publishPost({
+        accessToken,
+        platformAccountId: "sandbox_acc_1",
+        payload: {
+          text: "Future scheduled announcement",
+          scheduledAt,
+        },
+      });
+      expect(scheduledPost.status).toBe("scheduled");
+      expect(scheduledPost.publishedAt).toBeNull();
+      expect(scheduledPost.scheduledAt).toEqual(scheduledAt);
+    });
+
+    test("should simulate deterministic publishing failures and reject unsupported content", async () => {
+      const adapter = createSandboxAdapter();
+      const { accessToken } = await issueSandboxToken(adapter, "sandbox_acc_1");
+
+      await expect(
+        adapter.publishPost({
+          accessToken,
+          platformAccountId: "sandbox_acc_1",
+          payload: { text: "Trigger [sandbox:rate_limit]" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.RATE_LIMITED,
+        statusCode: 429,
+      });
+
+      await expect(
+        adapter.publishPost({
+          accessToken,
+          platformAccountId: "sandbox_acc_1",
+          payload: { text: "Trigger [sandbox:provider_error]" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.PROVIDER_ERROR,
+        statusCode: 502,
+      });
+
+      await expect(
+        adapter.publishPost({
+          accessToken,
+          platformAccountId: "sandbox_acc_1",
+          payload: { text: "Trigger [sandbox:unavailable]" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.PROVIDER_UNAVAILABLE,
+        statusCode: 503,
+      });
+
+      // Unsupported MIME type & oversized text
+      await expect(
+        adapter.publishPost({
+          accessToken,
+          platformAccountId: "sandbox_acc_1",
+          payload: {
+            text: "Bad attachment",
+            media: [
+              {
+                url: "https://cdn.example.com/file.exe",
+                mimeType: "application/octet-stream",
+              },
+            ],
+          },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+      });
+
+      await expect(
+        adapter.publishPost({
+          accessToken,
+          platformAccountId: "sandbox_acc_1",
+          payload: { text: "x".repeat(2001) },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.VALIDATION_ERROR,
+      });
+    });
+
+    test("should enforce token validity, account ownership, and instance isolation on publishPost and deletePublishedPost", async () => {
+      let nowMs = 1_700_000_000_000;
+      const adapterA = createSandboxAdapter({
+        tokenTtlMs: 60 * 1000,
+        now: () => nowMs,
+      });
+      const adapterB = createSandboxAdapter({ now: () => nowMs });
+
+      const tokenAcc1 = await issueSandboxToken(adapterA, "sandbox_acc_1");
+      const tokenAcc2 = await issueSandboxToken(adapterA, "sandbox_acc_2");
+
+      // Cross-account publish must be rejected
+      await expect(
+        adapterA.publishPost({
+          accessToken: tokenAcc1.accessToken,
+          platformAccountId: "sandbox_acc_2",
+          payload: { text: "Cross-account attempt" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INSUFFICIENT_SCOPES,
+        statusCode: 403,
+      });
+
+      // Publish on acc1, then verify acc2 cannot delete acc1's post
+      const published = await adapterA.publishPost({
+        accessToken: tokenAcc1.accessToken,
+        platformAccountId: "sandbox_acc_1",
+        payload: { text: "Owned by acc1" },
+      });
+
+      await expect(
+        adapterA.deletePublishedPost({
+          accessToken: tokenAcc2.accessToken,
+          platformAccountId: "sandbox_acc_2",
+          platformPostId: published.platformPostId,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INSUFFICIENT_SCOPES,
+        statusCode: 403,
+      });
+
+      // Token from adapterA cannot publish on adapterB
+      await expect(
+        adapterB.publishPost({
+          accessToken: tokenAcc1.accessToken,
+          platformAccountId: "sandbox_acc_1",
+          payload: { text: "Wrong adapter instance" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.PROVIDER_AUTH_FAILED,
+        statusCode: 401,
+      });
+
+      // Owner can delete post; second delete returns deleted: false
+      const del1 = await adapterA.deletePublishedPost({
+        accessToken: tokenAcc1.accessToken,
+        platformAccountId: "sandbox_acc_1",
+        platformPostId: published.platformPostId,
+      });
+      expect(del1).toEqual({ deleted: true, supported: true });
+
+      const del2 = await adapterA.deletePublishedPost({
+        accessToken: tokenAcc1.accessToken,
+        platformAccountId: "sandbox_acc_1",
+        platformPostId: published.platformPostId,
+      });
+      expect(del2).toEqual({ deleted: false, supported: true });
+
+      // Expired token rejected on publish & delete
+      nowMs += 120 * 1000;
+      await expect(
+        adapterA.publishPost({
+          accessToken: tokenAcc1.accessToken,
+          platformAccountId: "sandbox_acc_1",
+          payload: { text: "Expired token" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.TOKEN_EXPIRED,
+        statusCode: 401,
+      });
+
+      await expect(
+        adapterA.deletePublishedPost({
+          accessToken: tokenAcc1.accessToken,
+          platformAccountId: "sandbox_acc_1",
+          platformPostId: published.platformPostId,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.TOKEN_EXPIRED,
+        statusCode: 401,
+      });
+
+      // Revoked token rejected on publish
+      nowMs = 1_700_000_000_000;
+      const fresh = await issueSandboxToken(adapterA, "sandbox_acc_1");
+      await adapterA.revokeToken({ accessToken: fresh.accessToken });
+      await expect(
+        adapterA.publishPost({
+          accessToken: fresh.accessToken,
+          platformAccountId: "sandbox_acc_1",
+          payload: { text: "Revoked token" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.TOKEN_REVOKED,
+        statusCode: 401,
+      });
     });
   });
 });

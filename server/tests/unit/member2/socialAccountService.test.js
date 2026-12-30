@@ -28,6 +28,10 @@ const {
   createSocialAccountService,
   getAccountsByIds: defaultGetAccountsByIds,
   validateTargetAccounts: defaultValidateTargetAccounts,
+  getPublishingCapabilitiesForAccounts:
+    defaultGetPublishingCapabilitiesForAccounts,
+  publishPostToAccount: defaultPublishPostToAccount,
+  deletePublishedPostFromAccount: defaultDeletePublishedPostFromAccount,
 } = require("../../../src/services/socialAccountService");
 
 /**
@@ -2411,6 +2415,446 @@ describe("Member 2 - Social Account Orchestration Service", () => {
       expect(nonPublishableJson).not.toContain("secret_connected_leak_456");
       expect(nonPublishableJson).not.toContain("secret_errored_leak_789");
       expect(nonPublishableJson).not.toContain("lastError");
+    });
+  });
+
+  describe("Task A3.3 - Publishing capability lookup and publishing/deletion orchestration", () => {
+    function createUnverifiedPublishingAdapter(platform) {
+      const capabilities = createPlatformCapabilities({
+        platform,
+        displayName: platform.toUpperCase(),
+        isSandbox: false,
+        oauth: {
+          requiresPkce: false,
+          supportsRefreshToken: false,
+          supportsTokenRevocation: false,
+          supportsMultipleAccounts: false,
+        },
+        health: { supportsHealthCheck: true },
+        // publishing left at unverified defaults (supportsPublishing: null, supportsDeletePost: null)
+      });
+
+      class UnverifiedAdapter extends BasePlatformAdapter {
+        constructor() {
+          super({ platform, requiredEnvVars: [] });
+        }
+        async getAuthorizationUrl() {
+          return normalizeAuthorizationUrlResult({
+            authorizationUrl: `https://${platform}.example.com/oauth`,
+          });
+        }
+        async exchangeCodeForTokens() {
+          return normalizeTokenExchangeResult({ accessToken: "tok" });
+        }
+        async fetchAccountProfile() {
+          return normalizeAccountProfileResult({
+            platformAccountId: `${platform}_1`,
+            accountName: `${platform} Account`,
+          });
+        }
+        async checkHealth() {
+          return normalizeHealthCheckResult({
+            healthy: true,
+            status: "connected",
+          });
+        }
+        getCapabilities() {
+          return capabilities;
+        }
+      }
+
+      return new UnverifiedAdapter();
+    }
+
+    test("should expose A3.3 publishing orchestration methods on factory instances and default exports", () => {
+      expect(typeof service.getPublishingCapabilitiesForAccounts).toBe(
+        "function"
+      );
+      expect(typeof service.publishPostToAccount).toBe("function");
+      expect(typeof service.deletePublishedPostFromAccount).toBe("function");
+      expect(typeof defaultGetPublishingCapabilitiesForAccounts).toBe(
+        "function"
+      );
+      expect(typeof defaultPublishPostToAccount).toBe("function");
+      expect(typeof defaultDeletePublishedPostFromAccount).toBe("function");
+    });
+
+    test("should return workspace-scoped frozen publishing capabilities alongside validation results", async () => {
+      const workspaceA = new mongoose.Types.ObjectId();
+      const workspaceB = new mongoose.Types.ObjectId();
+
+      const { connected: accA } = await connectSandboxAccount({
+        workspaceId: workspaceA,
+        accountId: "sandbox_acc_1",
+      });
+      const { connected: accB } = await connectSandboxAccount({
+        workspaceId: workspaceB,
+        accountId: "sandbox_acc_1",
+      });
+
+      const result = await service.getPublishingCapabilitiesForAccounts({
+        workspaceId: workspaceA,
+        accountIds: [accA._id.toString(), accB._id.toString()],
+      });
+
+      expect(result.valid).toBe(false);
+      expect(result.requestedCount).toBe(2);
+      expect(result.validAccounts).toHaveLength(1);
+      expect(result.invalidAccounts).toHaveLength(1);
+      expect(result.invalidAccounts[0].reason).toBe(
+        ERROR_CODES.ACCOUNT_NOT_FOUND
+      );
+
+      const caps = result.capabilitiesByAccountId[accA._id.toString()];
+      expect(caps).toEqual({
+        supportsPublishing: true,
+        supportsTextOnly: true,
+        maxTextLength: 2000,
+        supportedMediaTypes: [
+          "image/jpeg",
+          "image/png",
+          "image/webp",
+          "image/gif",
+          "video/mp4",
+          "video/webm",
+          "video/quicktime",
+        ],
+        maxMediaCount: 4,
+        supportsScheduling: true,
+        supportsDeletePost: true,
+      });
+      expect(Object.isFrozen(caps)).toBe(true);
+      expect(
+        result.capabilitiesByAccountId[accB._id.toString()]
+      ).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain("v1:");
+      expect(JSON.stringify(result)).not.toContain("lastError");
+    });
+
+    test("should publish, auto-refresh expiring token, and delete posts end-to-end without leaking tokens or signed URLs", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+      const { connected } = await connectSandboxAccount({
+        workspaceId,
+        accountId: "sandbox_acc_1",
+      });
+
+      // Advance clock into refresh buffer (2 min left on 1h token) to trigger auto-refresh
+      currentTime += 58 * 60 * 1000;
+      const refreshSpy = jest.spyOn(sandboxAdapter, "refreshAccessToken");
+
+      const signedUrl =
+        "http://localhost:5000/public/media/507f1f77bcf86cd799439011?expires=1700009999&sig=secret_m4_sig";
+
+      const published = await service.publishPostToAccount({
+        workspaceId,
+        accountId: connected._id,
+        payload: {
+          text: "Auto-refreshed multi-platform post",
+          media: [{ url: signedUrl, mimeType: "image/jpeg", size: 4096 }],
+        },
+      });
+
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(published).toMatchObject({
+        platform: "sandbox",
+        platformAccountId: "sandbox_acc_1",
+        status: "published",
+        isMock: true,
+      });
+      expect(published.platformPostId).toMatch(/^sbx_post_/);
+      expect(JSON.stringify(published)).not.toContain("sbx_at_");
+      expect(JSON.stringify(published)).not.toContain("sbx_rt_");
+      expect(JSON.stringify(published)).not.toContain("secret_m4_sig");
+
+      const deleted = await service.deletePublishedPostFromAccount({
+        workspaceId,
+        accountId: connected._id,
+        platformPostId: published.platformPostId,
+      });
+      expect(deleted).toEqual({ deleted: true, supported: true });
+    });
+
+    test("should validate publish payload BEFORE decrypting or refreshing access tokens", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+      const { connected } = await connectSandboxAccount({
+        workspaceId,
+        accountId: "sandbox_acc_1",
+      });
+
+      // Advance clock into expiry buffer so getValidAccessToken would refresh if called
+      currentTime += 59 * 60 * 1000;
+      const refreshSpy = jest.spyOn(sandboxAdapter, "refreshAccessToken");
+      const publishSpy = jest.spyOn(sandboxAdapter, "publishPost");
+      const findOneSpy = jest.spyOn(MockSocialAccount, "findOne");
+
+      await expect(
+        service.publishPostToAccount({
+          workspaceId,
+          accountId: connected._id,
+          payload: { text: "x".repeat(2001) },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        statusCode: 400,
+      });
+
+      // Neither getValidAccessToken (findOne) nor refresh nor adapter.publishPost was invoked
+      expect(findOneSpy).not.toHaveBeenCalled();
+      expect(refreshSpy).not.toHaveBeenCalled();
+      expect(publishSpy).not.toHaveBeenCalled();
+    });
+
+    test("should require supportsPublishing === true and supportsDeletePost === true (rejecting null/unverified adapters before touching tokens)", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+      registry.register(createUnverifiedPublishingAdapter("facebook"));
+
+      const doc = new MockSocialAccount({
+        workspaceId,
+        connectedBy: new mongoose.Types.ObjectId(),
+        platform: "facebook",
+        platformAccountId: "facebook_1",
+        accountName: "FB Page",
+        accountType: "page",
+        status: "connected",
+        tokenExpiresAt: new Date(currentTime + 3600 * 1000),
+      });
+      doc.setTokens({ accessToken: "fb_secret_tok" });
+      await doc.save();
+
+      // validateTargetAccounts remains backward-compatible for supportsPublishing: null
+      const validation = await service.validateTargetAccounts({
+        workspaceId,
+        accountIds: [doc._id.toString()],
+      });
+      expect(validation.valid).toBe(true);
+
+      const findOneSpy = jest.spyOn(MockSocialAccount, "findOne");
+
+      // publishPostToAccount strictly requires supportsPublishing === true
+      await expect(
+        service.publishPostToAccount({
+          workspaceId,
+          accountId: doc._id,
+          payload: { text: "Should fail capability check" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        statusCode: 501,
+      });
+
+      // deletePublishedPostFromAccount strictly requires supportsDeletePost === true
+      await expect(
+        service.deletePublishedPostFromAccount({
+          workspaceId,
+          accountId: doc._id,
+          platformPostId: "fb_post_1",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        statusCode: 501,
+      });
+
+      // Never decrypted tokens
+      expect(findOneSpy).not.toHaveBeenCalled();
+    });
+
+    test("should enforce workspace isolation, reject disconnected accounts, and sanitize provider publish errors", async () => {
+      const workspaceA = new mongoose.Types.ObjectId();
+      const workspaceB = new mongoose.Types.ObjectId();
+
+      const { connected: accA } = await connectSandboxAccount({
+        workspaceId: workspaceA,
+        accountId: "sandbox_acc_1",
+      });
+
+      // Cross-workspace publish & delete must fail with ACCOUNT_NOT_FOUND
+      await expect(
+        service.publishPostToAccount({
+          workspaceId: workspaceB,
+          accountId: accA._id,
+          payload: { text: "Cross-workspace publish" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.ACCOUNT_NOT_FOUND,
+        statusCode: 404,
+      });
+
+      await expect(
+        service.deletePublishedPostFromAccount({
+          workspaceId: workspaceB,
+          accountId: accA._id,
+          platformPostId: "sbx_post_1",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.ACCOUNT_NOT_FOUND,
+        statusCode: 404,
+      });
+
+      // Provider error sanitization
+      let thrown;
+      try {
+        await service.publishPostToAccount({
+          workspaceId: workspaceA,
+          accountId: accA._id,
+          payload: { text: "Simulate [sandbox:rate_limit]" },
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(IntegrationError);
+      expect(thrown.code).toBe(ERROR_CODES.RATE_LIMITED);
+      expect(thrown.statusCode).toBe(429);
+      expect(thrown.toSafeJSON().message).toBe(
+        SAFE_ERROR_MESSAGES[ERROR_CODES.RATE_LIMITED]
+      );
+
+      // Disconnected account rejected with ACCOUNT_DISCONNECTED
+      await service.disconnectAccount({
+        workspaceId: workspaceA,
+        accountId: accA._id,
+      });
+      await expect(
+        service.publishPostToAccount({
+          workspaceId: workspaceA,
+          accountId: accA._id,
+          payload: { text: "After disconnect" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.ACCOUNT_DISCONNECTED,
+        statusCode: 409,
+      });
+    });
+
+    test("should enforce media-only (supportsTextOnly: false) and non-scheduling (supportsScheduling: false) platform constraints separately", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+      const mediaOnlyCaps = createPlatformCapabilities({
+        platform: "instagram",
+        displayName: "Instagram",
+        isSandbox: false,
+        oauth: {
+          requiresPkce: false,
+          supportsRefreshToken: false,
+          supportsTokenRevocation: false,
+          supportsMultipleAccounts: false,
+        },
+        health: { supportsHealthCheck: true },
+        publishing: {
+          supportsPublishing: true,
+          supportsTextOnly: false,
+          maxTextLength: 2200,
+          supportedMediaTypes: ["image/jpeg"],
+          maxMediaCount: 1,
+          supportsScheduling: false,
+          supportsDeletePost: false,
+        },
+      });
+
+      const publishPostMock = jest.fn(async ({ platformAccountId }) => ({
+        platform: "instagram",
+        platformAccountId,
+        platformPostId: "ig_post_001",
+        postUrl: "https://instagram.example.com/p/ig_post_001",
+        status: "published",
+        publishedAt: new Date(currentTime),
+        isMock: false,
+      }));
+
+      class MediaOnlyAdapter extends BasePlatformAdapter {
+        constructor() {
+          super({ platform: "instagram", requiredEnvVars: [] });
+        }
+        async getAuthorizationUrl() {
+          return normalizeAuthorizationUrlResult({
+            authorizationUrl: "https://instagram.example.com/oauth",
+          });
+        }
+        async exchangeCodeForTokens() {
+          return normalizeTokenExchangeResult({ accessToken: "ig_tok" });
+        }
+        async fetchAccountProfile() {
+          return normalizeAccountProfileResult({
+            platformAccountId: "ig_acc_1",
+            accountName: "IG Brand",
+            accountType: "business",
+          });
+        }
+        async checkHealth() {
+          return normalizeHealthCheckResult({
+            healthy: true,
+            status: "connected",
+          });
+        }
+        getCapabilities() {
+          return mediaOnlyCaps;
+        }
+      }
+      MediaOnlyAdapter.prototype.publishPost = publishPostMock;
+
+      registry.register(new MediaOnlyAdapter());
+
+      const doc = new MockSocialAccount({
+        workspaceId,
+        connectedBy: new mongoose.Types.ObjectId(),
+        platform: "instagram",
+        platformAccountId: "ig_acc_1",
+        accountName: "IG Brand",
+        accountType: "business",
+        status: "connected",
+        tokenExpiresAt: new Date(currentTime + 60 * 60 * 1000),
+      });
+      doc.setTokens({ accessToken: "ig_access_secret" });
+      await doc.save();
+
+      const signedImageUrl =
+        "http://localhost:5000/public/media/507f1f77bcf86cd799439011?expires=1700009999&sig=valid_sig";
+
+      // 1. Text-only publishing is rejected when supportsTextOnly is false
+      await expect(
+        service.publishPostToAccount({
+          workspaceId,
+          accountId: doc._id,
+          payload: { text: "Text-only post without media" },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        statusCode: 400,
+      });
+      expect(publishPostMock).not.toHaveBeenCalled();
+
+      // 2. Valid image post without scheduledAt is accepted and published
+      const published = await service.publishPostToAccount({
+        workspaceId,
+        accountId: doc._id,
+        payload: {
+          text: "Image post caption",
+          media: [{ url: signedImageUrl, mimeType: "image/jpeg", size: 2048 }],
+        },
+      });
+      expect(publishPostMock).toHaveBeenCalledTimes(1);
+      expect(published).toMatchObject({
+        platform: "instagram",
+        platformAccountId: "ig_acc_1",
+        platformPostId: "ig_post_001",
+        status: "published",
+        isMock: false,
+      });
+
+      // 3. Valid image post WITH scheduledAt is rejected when supportsScheduling is false
+      await expect(
+        service.publishPostToAccount({
+          workspaceId,
+          accountId: doc._id,
+          payload: {
+            text: "Scheduled image post",
+            media: [{ url: signedImageUrl, mimeType: "image/jpeg", size: 2048 }],
+            scheduledAt: new Date(currentTime + 30 * 60 * 1000),
+          },
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        statusCode: 501,
+      });
+      expect(publishPostMock).toHaveBeenCalledTimes(1);
     });
   });
 });

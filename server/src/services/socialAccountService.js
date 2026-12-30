@@ -14,17 +14,22 @@ const {
   createPlatformCapabilities,
 } = require("./platforms/platformCapabilities");
 const {
+  validatePublishPayload,
   normalizeAuthorizationUrlResult,
   normalizeTokenExchangeResult,
   normalizeTokenRefreshResult,
   normalizeAccountProfileResult,
   normalizeHealthCheckResult,
+  normalizePublishResult,
+  normalizeDeletePostResult,
 } = require("./platforms/baseAdapter");
 
 const DEFAULT_DEV_CALLBACK_BASE_URL = "http://localhost:5000/api/social-accounts";
 const DEFAULT_REFRESH_BUFFER_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_ACCOUNT_BATCH_SIZE = 100;
+const MAX_PLATFORM_POST_ID_LENGTH = 256;
 const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
+const CONTROL_CHAR_REGEX = /[\x00-\x1F\x7F]/;
 const LOCAL_FALLBACK_ENVS = new Set(["development", "test"]);
 
 function assertValidObjectId(value, fieldName, platform = null) {
@@ -1217,6 +1222,168 @@ function createSocialAccountService({
     };
   }
 
+  /**
+   * Backend-internal helper returning target validation results alongside
+   * deeply frozen publishing capabilities for each valid workspace account.
+   */
+  async function getPublishingCapabilitiesForAccounts({
+    workspaceId,
+    accountIds,
+  } = {}) {
+    const validation = await validateTargetAccounts({
+      workspaceId,
+      accountIds,
+      requirePublishable: true,
+    });
+
+    const capabilitiesByAccountId = {};
+    for (const account of validation.validAccounts) {
+      const adapter = registry.get(account.platform);
+      const capabilities = createPlatformCapabilities(adapter.getCapabilities());
+      capabilitiesByAccountId[account._id.toString()] = capabilities.publishing;
+    }
+
+    return {
+      valid: validation.valid,
+      requestedCount: validation.requestedCount,
+      validAccounts: validation.validAccounts,
+      invalidAccounts: validation.invalidAccounts,
+      capabilitiesByAccountId,
+    };
+  }
+
+  /**
+   * Backend-internal publishing orchestrator for downstream modules (M3).
+   * Validates workspace ownership, adapter capability (supportsPublishing === true),
+   * and publish payload BEFORE decrypting or refreshing access tokens.
+   */
+  async function publishPostToAccount({
+    workspaceId,
+    accountId,
+    payload,
+  } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+    assertValidObjectId(accountId, "accountId");
+
+    const validation = await validateTargetAccounts({
+      workspaceId,
+      accountIds: [accountId],
+      requirePublishable: true,
+    });
+
+    if (!validation.valid) {
+      const failure = validation.invalidAccounts[0];
+      throw new IntegrationError({
+        code: failure.reason,
+        platform: failure.platform,
+      });
+    }
+
+    const targetAccount = validation.validAccounts[0];
+    const platform = targetAccount.platform;
+    const adapter = registry.get(platform);
+    const capabilities = createPlatformCapabilities(adapter.getCapabilities());
+
+    if (capabilities.publishing.supportsPublishing !== true) {
+      throw new IntegrationError({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        platform,
+      });
+    }
+
+    // Fail-fast payload validation BEFORE decrypting or refreshing credentials
+    const normalizedPayload = validatePublishPayload(payload, capabilities, {
+      now,
+    });
+
+    const { accessToken, platformAccountId } = await getValidAccessToken({
+      workspaceId,
+      accountId,
+    });
+
+    try {
+      const rawResult = await adapter.publishPost({
+        accessToken,
+        platformAccountId,
+        payload: normalizedPayload,
+      });
+
+      return normalizePublishResult(rawResult, { platform });
+    } catch (err) {
+      throw normalizeProviderError(err, { platform });
+    }
+  }
+
+  /**
+   * Backend-internal remote post deletion orchestrator for downstream modules (M3).
+   * Requires supportsDeletePost === true and validates inputs before touching tokens.
+   */
+  async function deletePublishedPostFromAccount({
+    workspaceId,
+    accountId,
+    platformPostId,
+  } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+    assertValidObjectId(accountId, "accountId");
+
+    if (
+      typeof platformPostId !== "string" ||
+      platformPostId.trim().length === 0 ||
+      platformPostId.trim().length > MAX_PLATFORM_POST_ID_LENGTH ||
+      CONTROL_CHAR_REGEX.test(platformPostId.trim())
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Invalid platformPostId",
+      });
+    }
+
+    const trimmedPostId = platformPostId.trim();
+
+    const validation = await validateTargetAccounts({
+      workspaceId,
+      accountIds: [accountId],
+      requirePublishable: true,
+    });
+
+    if (!validation.valid) {
+      const failure = validation.invalidAccounts[0];
+      throw new IntegrationError({
+        code: failure.reason,
+        platform: failure.platform,
+      });
+    }
+
+    const targetAccount = validation.validAccounts[0];
+    const platform = targetAccount.platform;
+    const adapter = registry.get(platform);
+    const capabilities = createPlatformCapabilities(adapter.getCapabilities());
+
+    if (capabilities.publishing.supportsDeletePost !== true) {
+      throw new IntegrationError({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        platform,
+      });
+    }
+
+    const { accessToken, platformAccountId } = await getValidAccessToken({
+      workspaceId,
+      accountId,
+    });
+
+    try {
+      const rawResult = await adapter.deletePublishedPost({
+        accessToken,
+        platformAccountId,
+        platformPostId: trimmedPostId,
+      });
+
+      return normalizeDeletePostResult(rawResult, { platform });
+    } catch (err) {
+      throw normalizeProviderError(err, { platform });
+    }
+  }
+
   return Object.freeze({
     resolveRedirectUri,
     listAvailablePlatforms,
@@ -1230,6 +1397,9 @@ function createSocialAccountService({
     checkAccountHealth,
     disconnectAccount,
     getValidAccessToken,
+    getPublishingCapabilitiesForAccounts,
+    publishPostToAccount,
+    deletePublishedPostFromAccount,
   });
 }
 

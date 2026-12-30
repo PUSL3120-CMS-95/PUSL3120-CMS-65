@@ -22,7 +22,24 @@ const REQUIRED_ADAPTER_METHODS = Object.freeze([
 const OPTIONAL_ADAPTER_METHODS = Object.freeze([
   "refreshAccessToken",
   "revokeToken",
+  "publishPost",
+  "deletePublishedPost",
 ]);
+
+const ALLOWED_PUBLISH_STATUSES = Object.freeze([
+  "published",
+  "scheduled",
+  "processing",
+]);
+
+const PROTOTYPE_POLLUTION_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+const MAX_ALT_TEXT_LENGTH = 1000;
+const MAX_PLATFORM_POST_ID_LENGTH = 256;
 
 const ALLOWED_ACCOUNT_TYPES = Object.freeze([
   "personal",
@@ -99,6 +116,60 @@ function isValidHttpUrl(value) {
   } catch {
     return false;
   }
+}
+
+function hasPrototypePollutionKey(obj) {
+  return Object.keys(obj).some((key) => PROTOTYPE_POLLUTION_KEYS.has(key));
+}
+
+/**
+ * Validates an http/https URL while allowing legitimate signed media query
+ * parameters (e.g. M4 expires/sig) and rejecting embedded URL credentials
+ * or known OAuth secret parameters.
+ */
+function parseSafeHttpUrl(rawUrl, fieldName, platform) {
+  if (!isValidHttpUrl(rawUrl)) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: `${fieldName} must be a valid http or https URL`,
+      platform,
+    });
+  }
+
+  const parsed = new URL(rawUrl.trim());
+
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: `${fieldName} must not include embedded credentials`,
+      platform,
+    });
+  }
+
+  for (const paramKey of parsed.searchParams.keys()) {
+    if (FORBIDDEN_AUTH_URL_PARAMS.has(paramKey.trim().toLowerCase())) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: `${fieldName} must not include OAuth credential parameters`,
+        platform,
+      });
+    }
+  }
+
+  if (parsed.hash && parsed.hash.length > 1) {
+    const hashParams = new URLSearchParams(parsed.hash.slice(1));
+    for (const hashKey of hashParams.keys()) {
+      if (FORBIDDEN_AUTH_URL_PARAMS.has(hashKey.trim().toLowerCase())) {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: `${fieldName} must not include OAuth credential parameters`,
+          platform,
+        });
+      }
+    }
+  }
+
+  return parsed.toString();
 }
 
 function normalizeScopesList(scopes) {
@@ -520,6 +591,401 @@ function normalizeRevokeResult(payload, { platform = null } = {}) {
   };
 }
 
+/**
+ * Validates and normalizes a multi-platform publishing payload against a
+ * platform's capability descriptor. Compatible with M4 signed media URLs
+ * while rejecting embedded credentials and OAuth secret query parameters.
+ */
+function validatePublishPayload(
+  payload,
+  capabilities,
+  { now = () => Date.now() } = {}
+) {
+  const normalizedCapabilities = createPlatformCapabilities(capabilities);
+  const platform = normalizedCapabilities.platform;
+  const pubCaps = normalizedCapabilities.publishing;
+
+  if (pubCaps.supportsPublishing === false) {
+    throw new IntegrationError({
+      code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+      message: "Publishing is not supported by this platform",
+      platform,
+    });
+  }
+
+  assertPlainObjectPayload(payload, {
+    code: ERROR_CODES.VALIDATION_ERROR,
+    message: "Publish payload must be a non-null object",
+    platform,
+  });
+
+  if (hasPrototypePollutionKey(payload)) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "Publish payload contains forbidden property names",
+      platform,
+    });
+  }
+
+  const rawText = payload.text === undefined ? "" : payload.text;
+  if (typeof rawText !== "string") {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "Publish text must be a string",
+      platform,
+    });
+  }
+  const text = rawText.trim();
+
+  const rawMedia = payload.media === undefined ? [] : payload.media;
+  if (!Array.isArray(rawMedia)) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "Publish media must be an array",
+      platform,
+    });
+  }
+
+  if (
+    pubCaps.maxMediaCount !== null &&
+    rawMedia.length > pubCaps.maxMediaCount
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "Publish media exceeds platform attachment limit",
+      platform,
+    });
+  }
+
+  const media = rawMedia.map((item) => {
+    assertPlainObjectPayload(item, {
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "Media attachment must be a non-null object",
+      platform,
+    });
+
+    if (hasPrototypePollutionKey(item)) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Media attachment contains forbidden property names",
+        platform,
+      });
+    }
+
+    const url = parseSafeHttpUrl(item.url, "Media URL", platform);
+
+    if (typeof item.mimeType !== "string" || item.mimeType.trim().length === 0) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Media attachment mimeType is required",
+        platform,
+      });
+    }
+
+    const mimeType = item.mimeType.trim().toLowerCase();
+
+    if (
+      pubCaps.supportedMediaTypes.length === 0 ||
+      !pubCaps.supportedMediaTypes.includes(mimeType)
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        message: "Media MIME type is not supported by this platform",
+        platform,
+      });
+    }
+
+    let size = null;
+    if (item.size !== undefined && item.size !== null) {
+      if (!Number.isInteger(item.size) || item.size <= 0) {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: "Media size must be a positive integer",
+          platform,
+        });
+      }
+      size = item.size;
+    }
+
+    let altText = null;
+    if (item.altText !== undefined && item.altText !== null) {
+      if (
+        typeof item.altText !== "string" ||
+        item.altText.trim().length > MAX_ALT_TEXT_LENGTH
+      ) {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: "Media altText is invalid",
+          platform,
+        });
+      }
+      altText = item.altText.trim().length > 0 ? item.altText.trim() : null;
+    }
+
+    let width = null;
+    if (item.width !== undefined && item.width !== null) {
+      if (!Number.isInteger(item.width) || item.width <= 0) {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: "Media width must be a positive integer",
+          platform,
+        });
+      }
+      width = item.width;
+    }
+
+    let height = null;
+    if (item.height !== undefined && item.height !== null) {
+      if (!Number.isInteger(item.height) || item.height <= 0) {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: "Media height must be a positive integer",
+          platform,
+        });
+      }
+      height = item.height;
+    }
+
+    let durationSec = null;
+    if (item.durationSec !== undefined && item.durationSec !== null) {
+      if (
+        typeof item.durationSec !== "number" ||
+        !Number.isFinite(item.durationSec) ||
+        item.durationSec < 0
+      ) {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: "Media durationSec must be a non-negative number",
+          platform,
+        });
+      }
+      durationSec = item.durationSec;
+    }
+
+    return {
+      url,
+      mimeType,
+      size,
+      altText,
+      width,
+      height,
+      durationSec,
+    };
+  });
+
+  let linkUrl = null;
+  if (payload.linkUrl !== undefined && payload.linkUrl !== null) {
+    linkUrl = parseSafeHttpUrl(payload.linkUrl, "Link URL", platform);
+  }
+
+  if (text.length === 0 && media.length === 0 && linkUrl === null) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "Publish payload must include text, media, or linkUrl",
+      platform,
+    });
+  }
+
+  if (
+    media.length === 0 &&
+    linkUrl === null &&
+    pubCaps.supportsTextOnly === false
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "Text-only posts are not supported by this platform",
+      platform,
+    });
+  }
+
+  if (pubCaps.maxTextLength !== null && text.length > pubCaps.maxTextLength) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "Publish text exceeds platform character limit",
+      platform,
+    });
+  }
+
+  let scheduledAt = null;
+  if (payload.scheduledAt !== undefined && payload.scheduledAt !== null) {
+    if (pubCaps.supportsScheduling !== true) {
+      throw new IntegrationError({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        message: "Native scheduling is not supported by this platform",
+        platform,
+      });
+    }
+
+    const parsedSchedule =
+      payload.scheduledAt instanceof Date
+        ? payload.scheduledAt
+        : new Date(payload.scheduledAt);
+
+    if (
+      Number.isNaN(parsedSchedule.getTime()) ||
+      parsedSchedule.getTime() <= now()
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "scheduledAt must be a valid future timestamp",
+        platform,
+      });
+    }
+
+    scheduledAt = parsedSchedule;
+  }
+
+  return {
+    text,
+    media,
+    linkUrl,
+    scheduledAt,
+  };
+}
+
+/**
+ * Strictly validates and sanitizes a provider publishPost() response.
+ * Allowlists only non-secret post metadata fields.
+ */
+function normalizePublishResult(payload, { platform = null } = {}) {
+  assertPlainObjectPayload(payload, {
+    code: ERROR_CODES.PROVIDER_ERROR,
+    message: "Provider publish returned an invalid payload",
+    platform,
+  });
+
+  const resolvedPlatform = normalizePlatformIdentifier(
+    payload.platform !== undefined ? payload.platform : platform
+  );
+
+  if (
+    platform !== null &&
+    resolvedPlatform !== normalizePlatformIdentifier(platform)
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.PROVIDER_ERROR,
+      message: "Provider publish platform mismatch",
+      platform: normalizePlatformIdentifier(platform),
+    });
+  }
+
+  const {
+    platformAccountId,
+    platformPostId,
+    postUrl = null,
+    status = "published",
+    publishedAt = null,
+    scheduledAt = null,
+    isMock = false,
+  } = payload;
+
+  if (
+    typeof platformAccountId !== "string" ||
+    platformAccountId.trim().length === 0
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.PROVIDER_ERROR,
+      message: "Provider publish did not return a valid platformAccountId",
+      platform: resolvedPlatform,
+    });
+  }
+
+  if (
+    typeof platformPostId !== "string" ||
+    platformPostId.trim().length === 0 ||
+    platformPostId.trim().length > MAX_PLATFORM_POST_ID_LENGTH
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.PROVIDER_ERROR,
+      message: "Provider publish did not return a valid platformPostId",
+      platform: resolvedPlatform,
+    });
+  }
+
+  const normalizedStatus =
+    typeof status === "string" ? status.trim().toLowerCase() : "";
+
+  if (!ALLOWED_PUBLISH_STATUSES.includes(normalizedStatus)) {
+    throw new IntegrationError({
+      code: ERROR_CODES.PROVIDER_ERROR,
+      message: "Provider publish returned an invalid status",
+      platform: resolvedPlatform,
+    });
+  }
+
+  let normalizedPostUrl = null;
+  if (postUrl !== null && postUrl !== undefined) {
+    normalizedPostUrl = parseSafeHttpUrl(postUrl, "Post URL", resolvedPlatform);
+  }
+
+  const normalizedPublishedAt =
+    publishedAt !== null && publishedAt !== undefined
+      ? normalizeExpiresAt(publishedAt, resolvedPlatform)
+      : normalizedStatus === "published"
+        ? new Date()
+        : null;
+
+  const normalizedScheduledAt =
+    scheduledAt !== null && scheduledAt !== undefined
+      ? normalizeExpiresAt(scheduledAt, resolvedPlatform)
+      : null;
+
+  if (normalizedStatus === "scheduled" && normalizedScheduledAt === null) {
+    throw new IntegrationError({
+      code: ERROR_CODES.PROVIDER_ERROR,
+      message: "Scheduled publish result must include scheduledAt",
+      platform: resolvedPlatform,
+    });
+  }
+
+  if (typeof isMock !== "boolean") {
+    throw new IntegrationError({
+      code: ERROR_CODES.PROVIDER_ERROR,
+      message: "Provider publish isMock must be a boolean",
+      platform: resolvedPlatform,
+    });
+  }
+
+  return {
+    platform: resolvedPlatform,
+    platformAccountId: platformAccountId.trim(),
+    platformPostId: platformPostId.trim(),
+    postUrl: normalizedPostUrl,
+    status: normalizedStatus,
+    publishedAt: normalizedPublishedAt,
+    scheduledAt: normalizedScheduledAt,
+    isMock,
+  };
+}
+
+/**
+ * Strictly validates and sanitizes a provider deletePublishedPost() response.
+ */
+function normalizeDeletePostResult(payload, { platform = null } = {}) {
+  assertPlainObjectPayload(payload, {
+    code: ERROR_CODES.PROVIDER_ERROR,
+    message: "Provider post deletion returned an invalid payload",
+    platform,
+  });
+
+  if (
+    typeof payload.deleted !== "boolean" ||
+    typeof payload.supported !== "boolean"
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.PROVIDER_ERROR,
+      message:
+        "Provider post deletion result must include boolean deleted and supported flags",
+      platform,
+    });
+  }
+
+  return {
+    deleted: payload.deleted,
+    supported: payload.supported,
+  };
+}
+
 class BasePlatformAdapter {
   constructor({ platform, requiredEnvVars = [] } = {}) {
     this.platform = normalizePlatformIdentifier(platform);
@@ -537,6 +1003,10 @@ class BasePlatformAdapter {
       (envName) =>
         typeof env?.[envName] === "string" && env[envName].trim().length > 0
     );
+  }
+
+  getPublishingCapabilities() {
+    return this.getCapabilities().publishing;
   }
 }
 
@@ -605,6 +1075,26 @@ BasePlatformAdapter.prototype.revokeToken = markAsPlaceholder(
     throw new IntegrationError({
       code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
       message: "Remote token revocation is not supported by this platform",
+      platform: this.platform,
+    });
+  }
+);
+
+BasePlatformAdapter.prototype.publishPost = markAsPlaceholder(
+  async function publishPost() {
+    throw new IntegrationError({
+      code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+      message: "Publishing is not supported by this platform",
+      platform: this.platform,
+    });
+  }
+);
+
+BasePlatformAdapter.prototype.deletePublishedPost = markAsPlaceholder(
+  async function deletePublishedPost() {
+    throw new IntegrationError({
+      code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+      message: "Deleting published posts is not supported by this platform",
       platform: this.platform,
     });
   }
@@ -683,6 +1173,28 @@ function validateAdapterContract(adapter) {
     });
   }
 
+  if (
+    capabilities.publishing.supportsPublishing === true &&
+    !hasConcreteMethod(adapter, "publishPost")
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.INVALID_ADAPTER,
+      message: `Adapter for "${normalizedPlatform}" advertises publishing support but does not implement concrete publishPost()`,
+      platform: normalizedPlatform,
+    });
+  }
+
+  if (
+    capabilities.publishing.supportsDeletePost === true &&
+    !hasConcreteMethod(adapter, "deletePublishedPost")
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.INVALID_ADAPTER,
+      message: `Adapter for "${normalizedPlatform}" advertises post deletion support but does not implement concrete deletePublishedPost()`,
+      platform: normalizedPlatform,
+    });
+  }
+
   return {
     platform: normalizedPlatform,
     capabilities,
@@ -692,12 +1204,16 @@ function validateAdapterContract(adapter) {
 module.exports = {
   REQUIRED_ADAPTER_METHODS,
   OPTIONAL_ADAPTER_METHODS,
+  ALLOWED_PUBLISH_STATUSES,
   BasePlatformAdapter,
   validateAdapterContract,
+  validatePublishPayload,
   normalizeAuthorizationUrlResult,
   normalizeTokenExchangeResult,
   normalizeTokenRefreshResult,
   normalizeAccountProfileResult,
   normalizeHealthCheckResult,
   normalizeRevokeResult,
+  normalizePublishResult,
+  normalizeDeletePostResult,
 };
