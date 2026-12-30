@@ -1,0 +1,1403 @@
+const crypto = require("crypto");
+const mongoose = require("mongoose");
+const OAuthState = require("../../../src/models/OAuthState");
+const SocialAccount = require("../../../src/models/SocialAccount");
+const oauthStateService = require("../../../src/services/oauthStateService");
+const {
+  createAdapterRegistry,
+  createSandboxAdapter,
+} = require("../../../src/services/platforms");
+const {
+  BasePlatformAdapter,
+  normalizeAuthorizationUrlResult,
+  normalizeTokenExchangeResult,
+  normalizeTokenRefreshResult,
+  normalizeAccountProfileResult,
+  normalizeHealthCheckResult,
+} = require("../../../src/services/platforms/baseAdapter");
+const {
+  createPlatformCapabilities,
+} = require("../../../src/services/platforms/platformCapabilities");
+const {
+  ERROR_CODES,
+  SAFE_ERROR_MESSAGES,
+  IntegrationError,
+} = require("../../../src/services/platforms/integrationError");
+const {
+  createSocialAccountService,
+} = require("../../../src/services/socialAccountService");
+
+/**
+ * In-memory Mongoose-compatible harness for SocialAccount that uses real
+ * SocialAccount validation, setTokens/getAccessToken/getRefreshToken/clearTokens,
+ * and toJSON sanitization while enforcing the unique compound index.
+ */
+function createMockSocialAccountModel() {
+  const docs = new Map();
+
+  function matchesFilter(doc, filter) {
+    return Object.entries(filter).every(([key, value]) => {
+      if (value === undefined) return true;
+      const docVal = doc[key];
+      if (docVal instanceof mongoose.Types.ObjectId || value instanceof mongoose.Types.ObjectId) {
+        return String(docVal) === String(value);
+      }
+      return docVal === value;
+    });
+  }
+
+  function hydrateDoc(stored, selectClause = "") {
+    const data = { ...stored };
+    if (!selectClause.includes("+encryptedAccessToken")) {
+      delete data.encryptedAccessToken;
+    }
+    if (!selectClause.includes("+encryptedRefreshToken")) {
+      delete data.encryptedRefreshToken;
+    }
+
+    const instance = new SocialAccount(data);
+    instance.isNew = false;
+    attachSave(instance);
+    return instance;
+  }
+
+  function attachSave(instance) {
+    instance.save = async function save() {
+      if (MockSocialAccountModel._nextSaveError) {
+        const err = MockSocialAccountModel._nextSaveError;
+        MockSocialAccountModel._nextSaveError = null;
+        throw err;
+      }
+
+      await instance.validate();
+
+      // Enforce unique compound index { workspaceId, platform, platformAccountId }
+      for (const [id, existing] of docs.entries()) {
+        if (
+          id !== instance._id.toString() &&
+          String(existing.workspaceId) === String(instance.workspaceId) &&
+          existing.platform === instance.platform &&
+          existing.platformAccountId === instance.platformAccountId
+        ) {
+          const dupErr = new Error("E11000 duplicate key error");
+          dupErr.code = 11000;
+          throw dupErr;
+        }
+      }
+
+      const nowDate = new Date();
+      const existingStored = docs.get(instance._id.toString());
+      const stored = {
+        ...(existingStored || {}),
+        _id: instance._id,
+        workspaceId: instance.workspaceId,
+        connectedBy: instance.connectedBy,
+        platform: instance.platform,
+        platformAccountId: instance.platformAccountId,
+        accountName: instance.accountName,
+        username: instance.username,
+        accountType: instance.accountType,
+        avatarUrl: instance.avatarUrl,
+        profileUrl: instance.profileUrl,
+        encryptedAccessToken: instance.encryptedAccessToken,
+        encryptedRefreshToken: instance.encryptedRefreshToken,
+        tokenExpiresAt: instance.tokenExpiresAt,
+        scopes: [...instance.scopes],
+        status: instance.status,
+        lastSyncedAt: instance.lastSyncedAt,
+        lastHealthCheckAt: instance.lastHealthCheckAt,
+        lastError: instance.lastError,
+        isMock: instance.isMock,
+        createdAt: existingStored?.createdAt || nowDate,
+        updatedAt: nowDate,
+      };
+
+      docs.set(instance._id.toString(), stored);
+      return instance;
+    };
+  }
+
+  function MockSocialAccountModel(data) {
+    const instance = new SocialAccount(data);
+    attachSave(instance);
+    return instance;
+  }
+
+  MockSocialAccountModel.ACCOUNT_STATUSES = SocialAccount.ACCOUNT_STATUSES;
+  MockSocialAccountModel.SUPPORTED_PLATFORMS = SocialAccount.SUPPORTED_PLATFORMS;
+  MockSocialAccountModel._docs = docs;
+  MockSocialAccountModel._nextSaveError = null;
+
+  MockSocialAccountModel.findOne = (filter) => {
+    let selectClause = "";
+    const query = {
+      select(clause) {
+        selectClause = clause;
+        return query;
+      },
+      then(resolve, reject) {
+        try {
+          for (const stored of docs.values()) {
+            if (matchesFilter(stored, filter)) {
+              return resolve(hydrateDoc(stored, selectClause));
+            }
+          }
+          return resolve(null);
+        } catch (err) {
+          return reject(err);
+        }
+      },
+    };
+    return query;
+  };
+
+  MockSocialAccountModel.find = (filter) => {
+    const query = {
+      sort() {
+        return query;
+      },
+      then(resolve, reject) {
+        try {
+          const matched = [];
+          for (const stored of docs.values()) {
+            if (matchesFilter(stored, filter)) {
+              matched.push(hydrateDoc(stored, ""));
+            }
+          }
+          matched.sort((a, b) => b.createdAt - a.createdAt);
+          return resolve(matched);
+        } catch (err) {
+          return reject(err);
+        }
+      },
+    };
+    return query;
+  };
+
+  MockSocialAccountModel.updateOne = async (filter, update) => {
+    for (const [id, stored] of docs.entries()) {
+      if (matchesFilter(stored, filter)) {
+        if (update?.$set) {
+          Object.assign(stored, update.$set);
+        }
+        docs.set(id, stored);
+        return { matchedCount: 1, modifiedCount: 1 };
+      }
+    }
+    return { matchedCount: 0, modifiedCount: 0 };
+  };
+
+  return MockSocialAccountModel;
+}
+
+describe("Member 2 - Social Account Orchestration Service", () => {
+  const ORIGINAL_KEY = process.env.TOKEN_ENCRYPTION_KEY;
+  const TEST_KEY = crypto.randomBytes(32).toString("hex");
+
+  let stateStore;
+  let createStateSpy;
+  let deleteStateSpy;
+  let currentTime;
+  let registry;
+  let sandboxAdapter;
+  let MockSocialAccount;
+  let service;
+
+  beforeEach(() => {
+    process.env.TOKEN_ENCRYPTION_KEY = TEST_KEY;
+    currentTime = 1_700_000_000_000;
+    stateStore = new Map();
+
+    createStateSpy = jest
+      .spyOn(OAuthState, "create")
+      .mockImplementation(async (doc) => {
+        const modelDoc = new OAuthState(doc);
+        await modelDoc.validate();
+        const saved = {
+          _id: new mongoose.Types.ObjectId(),
+          stateHash: modelDoc.stateHash,
+          userId: modelDoc.userId,
+          workspaceId: modelDoc.workspaceId,
+          platform: modelDoc.platform,
+          encryptedCodeVerifier: modelDoc.encryptedCodeVerifier,
+          expiresAt: modelDoc.expiresAt,
+        };
+        stateStore.set(saved.stateHash, saved);
+        return saved;
+      });
+
+    deleteStateSpy = jest
+      .spyOn(OAuthState, "findOneAndDelete")
+      .mockImplementation((query) => ({
+        select: async () => {
+          const record = stateStore.get(query.stateHash);
+          if (
+            !record ||
+            record.platform !== query.platform ||
+            !(record.expiresAt.getTime() > query.expiresAt.$gt.getTime())
+          ) {
+            return null;
+          }
+          stateStore.delete(query.stateHash);
+          return record;
+        },
+      }));
+
+    registry = createAdapterRegistry();
+    sandboxAdapter = createSandboxAdapter({
+      tokenTtlMs: 60 * 60 * 1000,
+      expiringWindowMs: 5 * 60 * 1000,
+      now: () => currentTime,
+    });
+    registry.register(sandboxAdapter);
+
+    MockSocialAccount = createMockSocialAccountModel();
+
+    service = createSocialAccountService({
+      registry,
+      SocialAccountModel: MockSocialAccount,
+      oauthState: oauthStateService,
+      env: { NODE_ENV: "test" },
+      now: () => currentTime,
+    });
+  });
+
+  afterEach(() => {
+    createStateSpy.mockRestore();
+    deleteStateSpy.mockRestore();
+
+    if (ORIGINAL_KEY === undefined) {
+      delete process.env.TOKEN_ENCRYPTION_KEY;
+    } else {
+      process.env.TOKEN_ENCRYPTION_KEY = ORIGINAL_KEY;
+    }
+  });
+
+  async function connectSandboxAccount({
+    userId = new mongoose.Types.ObjectId(),
+    workspaceId = new mongoose.Types.ObjectId(),
+    accountId = "sandbox_acc_1",
+    usePkce = true,
+  } = {}) {
+    const init = await service.initiateConnection({
+      userId,
+      workspaceId,
+      platform: "sandbox",
+      usePkce,
+    });
+
+    const authUrl = new URL(init.authorizationUrl);
+    const { code } = sandboxAdapter.issueAuthorizationCode({
+      redirectUri: authUrl.searchParams.get("redirect_uri"),
+      codeChallenge: authUrl.searchParams.get("code_challenge"),
+      codeChallengeMethod: authUrl.searchParams.get("code_challenge_method"),
+      accountId,
+    });
+
+    const connected = await service.completeOAuthCallback({
+      platform: "sandbox",
+      code,
+      state: init.state,
+    });
+
+    return { userId, workspaceId, init, code, connected };
+  }
+
+  describe("Redirect URI security & production fail-closed configuration", () => {
+    test("should allow localhost callback fallback in development and test environments", () => {
+      const devService = createSocialAccountService({
+        registry,
+        SocialAccountModel: MockSocialAccount,
+        env: { NODE_ENV: "development" },
+      });
+      const testService = createSocialAccountService({
+        registry,
+        SocialAccountModel: MockSocialAccount,
+        env: { NODE_ENV: "test" },
+      });
+
+      expect(devService.resolveRedirectUri("sandbox")).toBe(
+        "http://localhost:5000/api/social-accounts/sandbox/callback"
+      );
+      expect(testService.resolveRedirectUri("facebook")).toBe(
+        "http://localhost:5000/api/social-accounts/facebook/callback"
+      );
+    });
+
+    test("should fail closed with PROVIDER_NOT_CONFIGURED when OAUTH_CALLBACK_BASE_URL is missing in production or staging", async () => {
+      const prodService = createSocialAccountService({
+        registry,
+        SocialAccountModel: MockSocialAccount,
+        oauthState: oauthStateService,
+        env: { NODE_ENV: "production" },
+      });
+      const stagingService = createSocialAccountService({
+        registry,
+        SocialAccountModel: MockSocialAccount,
+        oauthState: oauthStateService,
+        env: { NODE_ENV: "staging" },
+      });
+
+      expect(() => prodService.resolveRedirectUri("sandbox")).toThrow(
+        IntegrationError
+      );
+      try {
+        prodService.resolveRedirectUri("sandbox");
+      } catch (err) {
+        expect(err.code).toBe(ERROR_CODES.PROVIDER_NOT_CONFIGURED);
+        expect(err.statusCode).toBe(503);
+        expect(err.toSafeJSON().message).toBe(
+          SAFE_ERROR_MESSAGES[ERROR_CODES.PROVIDER_NOT_CONFIGURED]
+        );
+      }
+
+      expect(() => stagingService.resolveRedirectUri("sandbox")).toThrow(
+        IntegrationError
+      );
+
+      await expect(
+        prodService.initiateConnection({
+          userId: new mongoose.Types.ObjectId(),
+          workspaceId: new mongoose.Types.ObjectId(),
+          platform: "sandbox",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.PROVIDER_NOT_CONFIGURED,
+        statusCode: 503,
+      });
+    });
+
+    test("should succeed in production when valid OAUTH_CALLBACK_BASE_URL is configured and reject unsafe URLs", () => {
+      const prodService = createSocialAccountService({
+        registry,
+        SocialAccountModel: MockSocialAccount,
+        env: {
+          NODE_ENV: "production",
+          OAUTH_CALLBACK_BASE_URL: "https://api.omnipost.app/api/integrations/",
+        },
+      });
+
+      expect(prodService.resolveRedirectUri("sandbox")).toBe(
+        "https://api.omnipost.app/api/integrations/sandbox/callback"
+      );
+
+      const unsafeBases = [
+        "javascript:alert(1)",
+        "https://user:pass@api.omnipost.app/api/integrations",
+        "https://api.omnipost.app/api/integrations?foo=bar",
+        "https://api.omnipost.app/api/integrations#frag",
+        "not-a-valid-url",
+      ];
+
+      for (const badBase of unsafeBases) {
+        const badService = createSocialAccountService({
+          registry,
+          SocialAccountModel: MockSocialAccount,
+          env: {
+            NODE_ENV: "production",
+            OAUTH_CALLBACK_BASE_URL: badBase,
+          },
+        });
+
+        expect(() => badService.resolveRedirectUri("sandbox")).toThrow(
+          IntegrationError
+        );
+      }
+    });
+  });
+
+  describe("listAvailablePlatforms() & initiateConnection()", () => {
+    test("should list registered platforms with capabilities and configured status", () => {
+      const platforms = service.listAvailablePlatforms();
+
+      expect(platforms).toHaveLength(1);
+      expect(platforms[0]).toMatchObject({
+        platform: "sandbox",
+        displayName: "Sandbox",
+        isSandbox: true,
+        configured: true,
+      });
+    });
+
+    test("should initiate OAuth with PKCE, store encrypted verifier in state, and never return codeVerifier", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const result = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+        usePkce: true,
+      });
+
+      expect(result.platform).toBe("sandbox");
+      expect(result.state).toMatch(/^[0-9a-f]{64}$/);
+      expect(result.usesPkce).toBe(true);
+      expect(result).not.toHaveProperty("codeVerifier");
+
+      const parsedUrl = new URL(result.authorizationUrl);
+      expect(parsedUrl.searchParams.get("redirect_uri")).toBe(
+        "http://localhost:5000/api/social-accounts/sandbox/callback"
+      );
+      expect(parsedUrl.searchParams.get("code_challenge")).toBeTruthy();
+      expect(parsedUrl.searchParams.get("code_challenge_method")).toBe("S256");
+      expect(stateStore.size).toBe(1);
+    });
+
+    test("should reject invalid identifiers and unconfigured platforms during initiation", async () => {
+      await expect(
+        service.initiateConnection({
+          userId: "bad-id",
+          workspaceId: new mongoose.Types.ObjectId(),
+          platform: "sandbox",
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.VALIDATION_ERROR });
+
+      class UnconfiguredAdapter extends BasePlatformAdapter {
+        constructor() {
+          super({ platform: "facebook", requiredEnvVars: ["FB_APP_SECRET"] });
+        }
+        async getAuthorizationUrl() {
+          return normalizeAuthorizationUrlResult({
+            authorizationUrl: "https://fb.example.com/oauth",
+          });
+        }
+        async exchangeCodeForTokens() {
+          return normalizeTokenExchangeResult({ accessToken: "t" });
+        }
+        async fetchAccountProfile() {
+          return normalizeAccountProfileResult({
+            platformAccountId: "fb_1",
+            accountName: "FB",
+          });
+        }
+        async checkHealth() {
+          return normalizeHealthCheckResult({
+            healthy: true,
+            status: "connected",
+          });
+        }
+        getCapabilities() {
+          return createPlatformCapabilities({
+            platform: "facebook",
+            displayName: "Facebook",
+            isSandbox: false,
+            oauth: {
+              requiresPkce: false,
+              supportsRefreshToken: false,
+              supportsTokenRevocation: false,
+              supportsMultipleAccounts: true,
+            },
+            health: { supportsHealthCheck: true },
+          });
+        }
+      }
+
+      registry.register(new UnconfiguredAdapter());
+
+      await expect(
+        service.initiateConnection({
+          userId: new mongoose.Types.ObjectId(),
+          workspaceId: new mongoose.Types.ObjectId(),
+          platform: "facebook",
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.PROVIDER_NOT_CONFIGURED });
+    });
+  });
+
+  describe("completeOAuthCallback() — success, denied, replay, and upsert", () => {
+    test("should complete OAuth callback, encrypt tokens, derive identity from authenticated profile, and hide tokens", async () => {
+      const { connected, workspaceId, userId, code, init } =
+        await connectSandboxAccount({
+          accountId: "sandbox_acc_2",
+          usePkce: true,
+        });
+
+      expect(connected.workspaceId.toString()).toBe(workspaceId.toString());
+      expect(connected.connectedBy.toString()).toBe(userId.toString());
+      expect(connected.platform).toBe("sandbox");
+      expect(connected.platformAccountId).toBe("sandbox_acc_2");
+      expect(connected.accountName).toBe("OmniPost Sandbox Brand");
+      expect(connected.status).toBe("connected");
+      expect(connected.isMock).toBe(true);
+
+      // Client-facing response must never expose tokens
+      expect(connected).not.toHaveProperty("encryptedAccessToken");
+      expect(connected).not.toHaveProperty("encryptedRefreshToken");
+      expect(connected).not.toHaveProperty("accessToken");
+      expect(connected).not.toHaveProperty("refreshToken");
+
+      // Stored document must contain AES-256-GCM encrypted tokens
+      const stored = MockSocialAccount._docs.get(connected._id.toString());
+      expect(stored.encryptedAccessToken.startsWith("v1:")).toBe(true);
+      expect(stored.encryptedRefreshToken.startsWith("v1:")).toBe(true);
+
+      // Replaying consumed state fails
+      await expect(
+        service.completeOAuthCallback({
+          platform: "sandbox",
+          code,
+          state: init.state,
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.INVALID_GRANT });
+    });
+
+    test("should handle provider-denied OAuth callback (access_denied) accurately without token exchange or secret leakage", async () => {
+      const exchangeSpy = jest.spyOn(sandboxAdapter, "exchangeCodeForTokens");
+      const profileSpy = jest.spyOn(sandboxAdapter, "fetchAccountProfile");
+
+      const init = await service.initiateConnection({
+        userId: new mongoose.Types.ObjectId(),
+        workspaceId: new mongoose.Types.ObjectId(),
+        platform: "sandbox",
+      });
+
+      expect(stateStore.size).toBe(1);
+
+      let thrown;
+      try {
+        await service.completeOAuthCallback({
+          platform: "sandbox",
+          state: init.state,
+          error: "access_denied",
+        });
+      } catch (err) {
+        thrown = err;
+      }
+
+      // access_denied must map to PROVIDER_AUTH_FAILED (not INSUFFICIENT_SCOPES)
+      expect(thrown).toBeInstanceOf(IntegrationError);
+      expect(thrown.code).toBe(ERROR_CODES.PROVIDER_AUTH_FAILED);
+      expect(thrown.statusCode).toBe(401);
+      expect(thrown.toSafeJSON().message).toBe(
+        SAFE_ERROR_MESSAGES[ERROR_CODES.PROVIDER_AUTH_FAILED]
+      );
+
+      // Must NOT attempt token exchange or profile fetch, and no account persisted
+      expect(exchangeSpy).not.toHaveBeenCalled();
+      expect(profileSpy).not.toHaveBeenCalled();
+      expect(MockSocialAccount._docs.size).toBe(0);
+
+      // State must have been consumed safely (replay rejected)
+      expect(stateStore.size).toBe(0);
+      await expect(
+        service.completeOAuthCallback({
+          platform: "sandbox",
+          state: init.state,
+          error: "access_denied",
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.INVALID_GRANT });
+    });
+
+    test("should map insufficient_scope to INSUFFICIENT_SCOPES and sanitize unknown provider errors without leaking raw input", async () => {
+      const init1 = await service.initiateConnection({
+        userId: new mongoose.Types.ObjectId(),
+        workspaceId: new mongoose.Types.ObjectId(),
+        platform: "sandbox",
+      });
+
+      await expect(
+        service.completeOAuthCallback({
+          platform: "sandbox",
+          state: init1.state,
+          error: "insufficient_scope",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INSUFFICIENT_SCOPES,
+        statusCode: 403,
+      });
+
+      const init2 = await service.initiateConnection({
+        userId: new mongoose.Types.ObjectId(),
+        workspaceId: new mongoose.Types.ObjectId(),
+        platform: "sandbox",
+      });
+
+      const rawSecretError = "custom_error_leaking_ya29.SECRET_TOKEN_123";
+      let thrown;
+      try {
+        await service.completeOAuthCallback({
+          platform: "sandbox",
+          state: init2.state,
+          error: rawSecretError,
+        });
+      } catch (err) {
+        thrown = err;
+      }
+
+      expect(thrown.code).toBe(ERROR_CODES.PROVIDER_AUTH_FAILED);
+      expect(JSON.stringify(thrown.toSafeJSON())).not.toContain(
+        "SECRET_TOKEN_123"
+      );
+      expect(thrown.message).not.toContain("SECRET_TOKEN_123");
+    });
+
+    test("should NOT consume valid OAuth state when redirect URI configuration or callback parameters fail validation", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const init = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+
+      expect(stateStore.size).toBe(1);
+
+      // 1. Production config failure must fail BEFORE consuming valid state
+      const prodService = createSocialAccountService({
+        registry,
+        SocialAccountModel: MockSocialAccount,
+        oauthState: oauthStateService,
+        env: { NODE_ENV: "production" },
+        now: () => currentTime,
+      });
+
+      await expect(
+        prodService.completeOAuthCallback({
+          platform: "sandbox",
+          code: "some_code",
+          state: init.state,
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.PROVIDER_NOT_CONFIGURED });
+      expect(stateStore.size).toBe(1);
+
+      // 2. Malformed callback missing both code and error must fail BEFORE consuming valid state
+      await expect(
+        service.completeOAuthCallback({
+          platform: "sandbox",
+          state: init.state,
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.VALIDATION_ERROR });
+      expect(stateStore.size).toBe(1);
+    });
+
+    test("should reconnect an existing workspace account in place and isolate identical external accounts across workspaces", async () => {
+      const workspaceA = new mongoose.Types.ObjectId();
+      const workspaceB = new mongoose.Types.ObjectId();
+
+      const first = await connectSandboxAccount({
+        workspaceId: workspaceA,
+        accountId: "sandbox_acc_1",
+      });
+      await service.disconnectAccount({
+        workspaceId: workspaceA,
+        accountId: first.connected._id,
+      });
+
+      // Reconnecting same account in Workspace A reuses same record ID
+      const reconnected = await connectSandboxAccount({
+        workspaceId: workspaceA,
+        accountId: "sandbox_acc_1",
+      });
+      expect(reconnected.connected._id.toString()).toBe(
+        first.connected._id.toString()
+      );
+      expect(reconnected.connected.status).toBe("connected");
+
+      // Connecting same external sandbox_acc_1 in Workspace B creates a separate record
+      const wsBConnect = await connectSandboxAccount({
+        workspaceId: workspaceB,
+        accountId: "sandbox_acc_1",
+      });
+      expect(wsBConnect.connected._id.toString()).not.toBe(
+        first.connected._id.toString()
+      );
+      expect(MockSocialAccount._docs.size).toBe(2);
+    });
+
+    test("should recover cleanly from E11000 duplicate-key race during OAuth account creation", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      // Pre-seed the racing record as if another concurrent callback inserted it
+      const existing = await connectSandboxAccount({
+        userId,
+        workspaceId,
+        accountId: "sandbox_acc_1",
+      });
+      const existingId = existing.connected._id.toString();
+
+      // Initiate a second connection for the same workspace + account
+      const init = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+        usePkce: true,
+      });
+      const authUrl = new URL(init.authorizationUrl);
+      const { code } = sandboxAdapter.issueAuthorizationCode({
+        redirectUri: authUrl.searchParams.get("redirect_uri"),
+        codeChallenge: authUrl.searchParams.get("code_challenge"),
+        codeChallengeMethod: authUrl.searchParams.get("code_challenge_method"),
+        accountId: "sandbox_acc_1",
+      });
+
+      // Simulate race: initial findOne misses the concurrently inserted doc, so new save() hits E11000
+      const originalFindOne = MockSocialAccount.findOne;
+      let findOneCalls = 0;
+      MockSocialAccount.findOne = (filter) => {
+        findOneCalls += 1;
+        if (findOneCalls === 1) {
+          return {
+            select() {
+              return this;
+            },
+            then(resolve) {
+              return resolve(null);
+            },
+          };
+        }
+        return originalFindOne(filter);
+      };
+
+      try {
+        const recovered = await service.completeOAuthCallback({
+          platform: "sandbox",
+          code,
+          state: init.state,
+        });
+
+        expect(recovered._id.toString()).toBe(existingId);
+        expect(recovered.status).toBe("connected");
+        expect(recovered).not.toHaveProperty("encryptedAccessToken");
+        expect(MockSocialAccount._docs.size).toBe(1);
+      } finally {
+        MockSocialAccount.findOne = originalFindOne;
+      }
+    });
+  });
+
+  describe("Workspace isolation (list, get, refresh, health, disconnect)", () => {
+    test("should strictly isolate accounts by workspace and prevent cross-workspace IDOR", async () => {
+      const workspaceA = new mongoose.Types.ObjectId();
+      const workspaceB = new mongoose.Types.ObjectId();
+
+      const connA = await connectSandboxAccount({
+        workspaceId: workspaceA,
+        accountId: "sandbox_acc_1",
+      });
+      const connB = await connectSandboxAccount({
+        workspaceId: workspaceB,
+        accountId: "sandbox_acc_2",
+      });
+
+      const listA = await service.listWorkspaceAccounts({
+        workspaceId: workspaceA,
+      });
+      expect(listA).toHaveLength(1);
+      expect(listA[0]._id.toString()).toBe(connA.connected._id.toString());
+      expect(listA[0]).not.toHaveProperty("encryptedAccessToken");
+
+      const listAFiltered = await service.listWorkspaceAccounts({
+        workspaceId: workspaceA,
+        platform: "sandbox",
+        status: "connected",
+      });
+      expect(listAFiltered).toHaveLength(1);
+
+      const fetchedA = await service.getWorkspaceAccount({
+        workspaceId: workspaceA,
+        accountId: connA.connected._id,
+      });
+      expect(fetchedA._id.toString()).toBe(connA.connected._id.toString());
+
+      // Workspace B cannot view, refresh, health-check, disconnect, or read token for Workspace A's account
+      await expect(
+        service.getWorkspaceAccount({
+          workspaceId: workspaceB,
+          accountId: connA.connected._id,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.ACCOUNT_NOT_FOUND,
+        statusCode: 404,
+      });
+
+      await expect(
+        service.refreshAccountToken({
+          workspaceId: workspaceB,
+          accountId: connA.connected._id,
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.ACCOUNT_NOT_FOUND });
+
+      await expect(
+        service.checkAccountHealth({
+          workspaceId: workspaceB,
+          accountId: connA.connected._id,
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.ACCOUNT_NOT_FOUND });
+
+      await expect(
+        service.disconnectAccount({
+          workspaceId: workspaceB,
+          accountId: connA.connected._id,
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.ACCOUNT_NOT_FOUND });
+
+      await expect(
+        service.getValidAccessToken({
+          workspaceId: workspaceB,
+          accountId: connA.connected._id,
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.ACCOUNT_NOT_FOUND });
+
+      // Workspace B's own account remains intact
+      const fetchedB = await service.getWorkspaceAccount({
+        workspaceId: workspaceB,
+        accountId: connB.connected._id,
+      });
+      expect(fetchedB.platformAccountId).toBe("sandbox_acc_2");
+    });
+  });
+
+  describe("refreshAccountToken() — rotation, single-flight concurrency, and persistence failure", () => {
+    test("should refresh tokens, persist newly encrypted credentials, and coalesce concurrent refreshes", async () => {
+      const { workspaceId, connected } = await connectSandboxAccount();
+      const storedBefore = MockSocialAccount._docs.get(connected._id.toString());
+      const oldAccessCipher = storedBefore.encryptedAccessToken;
+      const oldRefreshCipher = storedBefore.encryptedRefreshToken;
+
+      const refreshSpy = jest.spyOn(sandboxAdapter, "refreshAccessToken");
+
+      currentTime += 30 * 60 * 1000;
+
+      // Fire 3 concurrent refreshes for the same account
+      const [r1, r2, r3] = await Promise.all([
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        }),
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        }),
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        }),
+      ]);
+
+      // Single-flight coalescing ensures adapter.refreshAccessToken was called ONCE
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(r1.status).toBe("connected");
+      expect(r2._id.toString()).toBe(r1._id.toString());
+      expect(r3._id.toString()).toBe(r1._id.toString());
+      expect(r1).not.toHaveProperty("encryptedAccessToken");
+
+      const storedAfter = MockSocialAccount._docs.get(connected._id.toString());
+      expect(storedAfter.encryptedAccessToken).not.toBe(oldAccessCipher);
+      expect(storedAfter.encryptedRefreshToken).not.toBe(oldRefreshCipher);
+
+      // Rotated token is healthy (replay protection was NOT triggered)
+      const { health } = await service.checkAccountHealth({
+        workspaceId,
+        accountId: connected._id,
+      });
+      expect(health.healthy).toBe(true);
+      expect(health.status).toBe("connected");
+    });
+
+    test("should safely handle post-rotation DB persistence failure, clear stale tokens, and prevent reuse of old refresh token", async () => {
+      const { workspaceId, connected } = await connectSandboxAccount();
+      const refreshSpy = jest.spyOn(sandboxAdapter, "refreshAccessToken");
+
+      // Simulate MongoDB failing on account.save() AFTER provider rotated tokens
+      MockSocialAccount._nextSaveError = new Error("MongoDB write failure");
+
+      await expect(
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.TOKEN_PERSISTENCE_FAILED,
+        statusCode: 500,
+        retryable: false,
+      });
+
+      // Must NOT retry the old refresh token
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+      // Best-effort updateOne flagged account as error AND cleared stale tokens/expiry
+      const stored = MockSocialAccount._docs.get(connected._id.toString());
+      expect(stored.status).toBe("error");
+      expect(stored.lastError).toBe(
+        SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_PERSISTENCE_FAILED]
+      );
+      expect(stored.encryptedAccessToken).toBeNull();
+      expect(stored.encryptedRefreshToken).toBeNull();
+      expect(stored.tokenExpiresAt).toBeNull();
+
+      // A second refresh attempt must fail safely WITHOUT reusing the old refresh token
+      await expect(
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.TOKEN_PERSISTENCE_FAILED,
+        statusCode: 500,
+        retryable: false,
+      });
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+      // getValidAccessToken must also reject cleanly without returning stale credentials
+      await expect(
+        service.getValidAccessToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.TOKEN_PERSISTENCE_FAILED,
+        statusCode: 500,
+        retryable: false,
+      });
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+    });
+
+    test("should preserve existing refresh token when provider refresh omits a new refresh token", async () => {
+      class NonRotatingAdapter extends BasePlatformAdapter {
+        constructor() {
+          super({ platform: "x", requiredEnvVars: [] });
+        }
+        async getAuthorizationUrl({ state, redirectUri }) {
+          return normalizeAuthorizationUrlResult({
+            authorizationUrl: `https://x.example.com/oauth?state=${state}&redirect_uri=${encodeURIComponent(redirectUri)}`,
+            scopes: ["tweet.read"],
+            usesPkce: false,
+          });
+        }
+        async exchangeCodeForTokens() {
+          return normalizeTokenExchangeResult({
+            accessToken: "x_initial_access_token",
+            refreshToken: "x_persistent_refresh_token",
+            expiresAt: new Date(currentTime + 3600 * 1000),
+            scopes: ["tweet.read"],
+          });
+        }
+        async fetchAccountProfile() {
+          return normalizeAccountProfileResult({
+            platformAccountId: "x_acc_99",
+            accountName: "OmniPost X",
+            accountType: "personal",
+            isMock: false,
+          });
+        }
+        async refreshAccessToken() {
+          // Omit refreshToken intentionally (non-rotating provider)
+          return normalizeTokenRefreshResult({
+            accessToken: "x_rotated_access_token_only",
+            expiresAt: new Date(currentTime + 7200 * 1000),
+          });
+        }
+        async checkHealth() {
+          return normalizeHealthCheckResult({
+            healthy: true,
+            status: "connected",
+          });
+        }
+        getCapabilities() {
+          return createPlatformCapabilities({
+            platform: "x",
+            displayName: "X",
+            isSandbox: false,
+            oauth: {
+              requiresPkce: false,
+              supportsRefreshToken: true,
+              supportsTokenRevocation: false,
+              supportsMultipleAccounts: false,
+            },
+            health: { supportsHealthCheck: true },
+          });
+        }
+      }
+
+      registry.register(new NonRotatingAdapter());
+
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const init = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "x",
+      });
+      const connected = await service.completeOAuthCallback({
+        platform: "x",
+        code: "x_auth_code",
+        state: init.state,
+      });
+
+      const storedBefore = MockSocialAccount._docs.get(connected._id.toString());
+      const originalAccessCipher = storedBefore.encryptedAccessToken;
+      const originalRefreshCipher = storedBefore.encryptedRefreshToken;
+
+      const refreshed = await service.refreshAccountToken({
+        workspaceId,
+        accountId: connected._id,
+      });
+
+      expect(refreshed.status).toBe("connected");
+      const storedAfter = MockSocialAccount._docs.get(connected._id.toString());
+      expect(storedAfter.encryptedAccessToken).not.toBe(originalAccessCipher);
+      expect(storedAfter.encryptedRefreshToken).toBe(originalRefreshCipher);
+
+      const { accessToken } = await service.getValidAccessToken({
+        workspaceId,
+        accountId: connected._id,
+      });
+      expect(accessToken).toBe("x_rotated_access_token_only");
+    });
+
+    test("should transition account to error with safe lastError on PROVIDER_AUTH_FAILED and INSUFFICIENT_SCOPES refresh failures", async () => {
+      const { workspaceId, connected } = await connectSandboxAccount();
+
+      // 1. HTTP 401 -> PROVIDER_AUTH_FAILED -> status: "error"
+      jest
+        .spyOn(sandboxAdapter, "refreshAccessToken")
+        .mockRejectedValueOnce({
+          response: {
+            status: 401,
+            data: { message: "Unauthorized Bearer ya29.RAW_SECRET_401" },
+          },
+        });
+
+      await expect(
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.PROVIDER_AUTH_FAILED,
+        statusCode: 401,
+      });
+
+      let stored = MockSocialAccount._docs.get(connected._id.toString());
+      expect(stored.status).toBe("error");
+      expect(stored.lastError).toBe(
+        SAFE_ERROR_MESSAGES[ERROR_CODES.PROVIDER_AUTH_FAILED]
+      );
+      expect(stored.lastError).not.toContain("RAW_SECRET_401");
+
+      // 2. insufficient_scope -> INSUFFICIENT_SCOPES -> status: "error"
+      stored.status = "connected";
+      stored.lastError = null;
+
+      jest
+        .spyOn(sandboxAdapter, "refreshAccessToken")
+        .mockRejectedValueOnce({
+          response: {
+            status: 403,
+            data: {
+              error: "insufficient_scope",
+              message: "Raw scope leak SECRET_403",
+            },
+          },
+        });
+
+      await expect(
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INSUFFICIENT_SCOPES,
+        statusCode: 403,
+      });
+
+      stored = MockSocialAccount._docs.get(connected._id.toString());
+      expect(stored.status).toBe("error");
+      expect(stored.lastError).toBe(
+        SAFE_ERROR_MESSAGES[ERROR_CODES.INSUFFICIENT_SCOPES]
+      );
+      expect(stored.lastError).not.toContain("SECRET_403");
+    });
+
+    test("should mark account expired with safe lastError when token decryption fails inside refreshAccountToken", async () => {
+      const { workspaceId, connected } = await connectSandboxAccount();
+
+      // Simulate corrupted ciphertext stored in DB
+      const stored = MockSocialAccount._docs.get(connected._id.toString());
+      stored.encryptedRefreshToken =
+        "v1:00112233445566778899aabb:00112233445566778899aabbccddeeff:deadbeef";
+
+      await expect(
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.TOKEN_EXPIRED });
+
+      const updated = MockSocialAccount._docs.get(connected._id.toString());
+      expect(updated.status).toBe("expired");
+      expect(updated.lastError).toBe(
+        SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_EXPIRED]
+      );
+    });
+
+    test("should preserve existing valid tokens on transient refresh error and mark revoked on fatal refresh error", async () => {
+      const { workspaceId, connected } = await connectSandboxAccount();
+      const storedBefore = MockSocialAccount._docs.get(connected._id.toString());
+      const originalAccessCipher = storedBefore.encryptedAccessToken;
+
+      // Transient 429 rate limit must NOT corrupt status or tokens
+      const transientSpy = jest
+        .spyOn(sandboxAdapter, "refreshAccessToken")
+        .mockRejectedValueOnce({
+          response: {
+            status: 429,
+            data: { message: "rate limit with secret_token_xyz" },
+          },
+        });
+
+      await expect(
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.RATE_LIMITED,
+        retryable: true,
+      });
+
+      const storedAfterTransient = MockSocialAccount._docs.get(
+        connected._id.toString()
+      );
+      expect(storedAfterTransient.status).toBe("connected");
+      expect(storedAfterTransient.encryptedAccessToken).toBe(
+        originalAccessCipher
+      );
+
+      transientSpy.mockRestore();
+
+      // Fatal revocation transitions status to "revoked" with safe lastError
+      jest
+        .spyOn(sandboxAdapter, "refreshAccessToken")
+        .mockRejectedValueOnce({ oauthError: "revoked_token" });
+
+      await expect(
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({ code: ERROR_CODES.TOKEN_REVOKED });
+
+      const storedAfterRevoked = MockSocialAccount._docs.get(
+        connected._id.toString()
+      );
+      expect(storedAfterRevoked.status).toBe("revoked");
+      expect(storedAfterRevoked.lastError).toBe(
+        SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_REVOKED]
+      );
+    });
+  });
+
+  describe("checkAccountHealth(), disconnectAccount(), and getValidAccessToken()", () => {
+    test("should persist safe predefined health errors and never store raw provider messages in lastError", async () => {
+      const { workspaceId, connected } = await connectSandboxAccount();
+
+      // Advance past expiry
+      currentTime += 61 * 60 * 1000;
+      const expiredRes = await service.checkAccountHealth({
+        workspaceId,
+        accountId: connected._id,
+      });
+
+      expect(expiredRes.health.healthy).toBe(false);
+      expect(expiredRes.health.status).toBe("expired");
+      expect(expiredRes.account.status).toBe("expired");
+      expect(expiredRes.account.lastError).toBe(
+        SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_EXPIRED]
+      );
+
+      // Even if a provider throws a raw error containing secrets, lastError must only store safe message
+      jest.spyOn(sandboxAdapter, "checkHealth").mockRejectedValueOnce(
+        Object.assign(
+          new Error("Upstream failure Bearer ya29.LEAKED_HEALTH_SECRET"),
+          { status: 502 }
+        )
+      );
+
+      const errorRes = await service.checkAccountHealth({
+        workspaceId,
+        accountId: connected._id,
+      });
+
+      expect(errorRes.health.healthy).toBe(false);
+      expect(errorRes.health.status).toBe("error");
+      expect(errorRes.account.lastError).toBe(
+        SAFE_ERROR_MESSAGES[ERROR_CODES.PROVIDER_UNAVAILABLE]
+      );
+      expect(errorRes.account.lastError).not.toContain("LEAKED_HEALTH_SECRET");
+    });
+
+    test("should revoke remote tokens, clear encrypted credentials, and soft-disconnect cleanly", async () => {
+      const { workspaceId, connected } = await connectSandboxAccount();
+
+      const res = await service.disconnectAccount({
+        workspaceId,
+        accountId: connected._id,
+      });
+
+      expect(res.remoteRevoked).toBe(true);
+      expect(res.account.status).toBe("disconnected");
+      expect(res.account).not.toHaveProperty("encryptedAccessToken");
+
+      const stored = MockSocialAccount._docs.get(connected._id.toString());
+      expect(stored.encryptedAccessToken).toBeNull();
+      expect(stored.encryptedRefreshToken).toBeNull();
+      expect(stored.tokenExpiresAt).toBeNull();
+      expect(stored.status).toBe("disconnected");
+
+      // Refresh and getValidAccessToken must reject disconnected account with ACCOUNT_DISCONNECTED (409)
+      await expect(
+        service.refreshAccountToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.ACCOUNT_DISCONNECTED,
+        statusCode: 409,
+      });
+
+      await expect(
+        service.getValidAccessToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.ACCOUNT_DISCONNECTED,
+        statusCode: 409,
+      });
+
+      // Health check on disconnected account succeeds safely without provider call
+      const disconnectedHealth = await service.checkAccountHealth({
+        workspaceId,
+        accountId: connected._id,
+      });
+      expect(disconnectedHealth.health.status).toBe("disconnected");
+      expect(disconnectedHealth.health.errorCode).toBe(
+        ERROR_CODES.ACCOUNT_DISCONNECTED
+      );
+    });
+
+    test("should still complete local soft-disconnect even if remote token revocation fails", async () => {
+      const { workspaceId, connected } = await connectSandboxAccount();
+
+      jest
+        .spyOn(sandboxAdapter, "revokeToken")
+        .mockRejectedValueOnce(new Error("Provider timeout"));
+
+      const res = await service.disconnectAccount({
+        workspaceId,
+        accountId: connected._id,
+      });
+
+      expect(res.remoteRevoked).toBe(false);
+      expect(res.account.status).toBe("disconnected");
+
+      const stored = MockSocialAccount._docs.get(connected._id.toString());
+      expect(stored.encryptedAccessToken).toBeNull();
+      expect(stored.encryptedRefreshToken).toBeNull();
+    });
+
+    test("should return valid decrypted access token internally and auto-refresh when within buffer", async () => {
+      const { workspaceId, connected } = await connectSandboxAccount();
+
+      const first = await service.getValidAccessToken({
+        workspaceId,
+        accountId: connected._id,
+      });
+      expect(first.accessToken).toMatch(/^sbx_at_[0-9a-f]{64}$/);
+      expect(first.platform).toBe("sandbox");
+      expect(first.platformAccountId).toBe("sandbox_acc_1");
+
+      // Advance into the 5-minute refresh buffer (57 min elapsed of 60 min TTL)
+      currentTime += 57 * 60 * 1000;
+
+      const refreshed = await service.getValidAccessToken({
+        workspaceId,
+        accountId: connected._id,
+      });
+      expect(refreshed.accessToken).toMatch(/^sbx_at_[0-9a-f]{64}$/);
+      expect(refreshed.accessToken).not.toBe(first.accessToken);
+    });
+
+    test("should handle expired accounts when tokenExpiresAt is null (refresh if supported, reject with TOKEN_EXPIRED otherwise)", async () => {
+      // Case A: Account marked expired with tokenExpiresAt: null and supported refresh -> must refresh, never return old token
+      const { workspaceId, connected } = await connectSandboxAccount();
+      const initial = await service.getValidAccessToken({
+        workspaceId,
+        accountId: connected._id,
+      });
+
+      const stored = MockSocialAccount._docs.get(connected._id.toString());
+      stored.status = "expired";
+      stored.tokenExpiresAt = null;
+
+      const refreshed = await service.getValidAccessToken({
+        workspaceId,
+        accountId: connected._id,
+      });
+      expect(refreshed.accessToken).toMatch(/^sbx_at_[0-9a-f]{64}$/);
+      expect(refreshed.accessToken).not.toBe(initial.accessToken);
+
+      // Case B: Account marked expired with tokenExpiresAt: null and NO refresh token -> must reject with TOKEN_EXPIRED
+      const storedAfter = MockSocialAccount._docs.get(connected._id.toString());
+      storedAfter.status = "expired";
+      storedAfter.tokenExpiresAt = null;
+      storedAfter.encryptedRefreshToken = null;
+
+      await expect(
+        service.getValidAccessToken({
+          workspaceId,
+          accountId: connected._id,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.TOKEN_EXPIRED,
+        statusCode: 401,
+      });
+    });
+
+    test("should wrap MongoDB/Mongoose persistence failures into safe IntegrationError on reconnect, health-check, and disconnect", async () => {
+      const { workspaceId, connected } = await connectSandboxAccount();
+
+      // Health check save failure must not expose raw DB message
+      MockSocialAccount._nextSaveError = new Error(
+        "MongoServerError: internal topology secret_db_host"
+      );
+      let thrownHealth;
+      try {
+        await service.checkAccountHealth({
+          workspaceId,
+          accountId: connected._id,
+        });
+      } catch (err) {
+        thrownHealth = err;
+      }
+      expect(thrownHealth).toBeInstanceOf(IntegrationError);
+      expect(thrownHealth.code).toBe(ERROR_CODES.PROVIDER_ERROR);
+      expect(JSON.stringify(thrownHealth.toSafeJSON())).not.toContain(
+        "secret_db_host"
+      );
+
+      // Disconnect save failure must not expose raw DB message
+      MockSocialAccount._nextSaveError = new Error(
+        "MongoServerError: internal secret_disconnect_err"
+      );
+      let thrownDisconnect;
+      try {
+        await service.disconnectAccount({
+          workspaceId,
+          accountId: connected._id,
+        });
+      } catch (err) {
+        thrownDisconnect = err;
+      }
+      expect(thrownDisconnect).toBeInstanceOf(IntegrationError);
+      expect(thrownDisconnect.code).toBe(ERROR_CODES.PROVIDER_ERROR);
+      expect(JSON.stringify(thrownDisconnect.toSafeJSON())).not.toContain(
+        "secret_disconnect_err"
+      );
+    });
+  });
+});

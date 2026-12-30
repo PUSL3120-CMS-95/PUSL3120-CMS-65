@@ -1,0 +1,1003 @@
+const crypto = require("crypto");
+const mongoose = require("mongoose");
+const SocialAccount = require("../models/SocialAccount");
+const oauthStateService = require("./oauthStateService");
+const { defaultAdapterRegistry } = require("./platforms");
+const {
+  ERROR_CODES,
+  SAFE_ERROR_MESSAGES,
+  IntegrationError,
+  normalizeProviderError,
+} = require("./platforms/integrationError");
+const {
+  normalizePlatformIdentifier,
+  createPlatformCapabilities,
+} = require("./platforms/platformCapabilities");
+const {
+  normalizeAuthorizationUrlResult,
+  normalizeTokenExchangeResult,
+  normalizeTokenRefreshResult,
+  normalizeAccountProfileResult,
+  normalizeHealthCheckResult,
+} = require("./platforms/baseAdapter");
+
+const DEFAULT_DEV_CALLBACK_BASE_URL = "http://localhost:5000/api/social-accounts";
+const DEFAULT_REFRESH_BUFFER_MS = 5 * 60 * 1000; // 5 minutes
+const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
+const LOCAL_FALLBACK_ENVS = new Set(["development", "test"]);
+
+function assertValidObjectId(value, fieldName, platform = null) {
+  const isValid =
+    value instanceof mongoose.Types.ObjectId ||
+    (typeof value === "string" && OBJECT_ID_HEX_REGEX.test(value));
+
+  if (!isValid || !mongoose.isValidObjectId(value)) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: `Invalid ${fieldName}`,
+      platform,
+    });
+  }
+}
+
+function validateStrictCallbackUrl(rawUrl, platform) {
+  if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "OAuth callback URL must be a non-empty string",
+      platform,
+    });
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "OAuth callback URL is malformed",
+      platform,
+    });
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "OAuth callback URL must use http or https",
+      platform,
+    });
+  }
+
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "OAuth callback URL must not include embedded credentials",
+      platform,
+    });
+  }
+
+  if (parsed.search.length > 0 || parsed.hash.length > 0) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "OAuth callback URL must not include query parameters or hash",
+      platform,
+    });
+  }
+
+  return parsed;
+}
+
+function generatePkcePair() {
+  const codeVerifier = crypto.randomBytes(32).toString("base64url");
+  const codeChallenge = crypto
+    .createHash("sha256")
+    .update(codeVerifier, "utf8")
+    .digest("base64url");
+
+  return {
+    codeVerifier,
+    codeChallenge,
+    codeChallengeMethod: "S256",
+  };
+}
+
+function isDuplicateKeyError(error) {
+  return Boolean(error && (error.code === 11000 || error.code === 11001));
+}
+
+async function persistAccountOrThrow(account, platform) {
+  try {
+    await account.save();
+  } catch {
+    throw new IntegrationError({
+      code: ERROR_CODES.PROVIDER_ERROR,
+      message: "Failed to persist social account changes",
+      platform,
+    });
+  }
+}
+
+function createSocialAccountService({
+  registry = defaultAdapterRegistry,
+  SocialAccountModel = SocialAccount,
+  oauthState = oauthStateService,
+  callbackBaseUrl = undefined,
+  redirectUriResolver = null,
+  env = process.env,
+  now = () => Date.now(),
+  refreshBufferMs = DEFAULT_REFRESH_BUFFER_MS,
+} = {}) {
+  const inFlightRefreshes = new Map();
+
+  function resolveRedirectUri(platform) {
+    const normalizedPlatform = normalizePlatformIdentifier(platform);
+
+    if (typeof redirectUriResolver === "function") {
+      const resolved = redirectUriResolver(normalizedPlatform);
+      return validateStrictCallbackUrl(resolved, normalizedPlatform).toString();
+    }
+
+    const configuredBase =
+      callbackBaseUrl !== undefined
+        ? callbackBaseUrl
+        : env?.OAUTH_CALLBACK_BASE_URL;
+
+    let baseToUse =
+      typeof configuredBase === "string" && configuredBase.trim().length > 0
+        ? configuredBase.trim()
+        : null;
+
+    if (!baseToUse) {
+      const rawNodeEnv =
+        typeof env?.NODE_ENV === "string" && env.NODE_ENV.trim().length > 0
+          ? env.NODE_ENV.trim().toLowerCase()
+          : "development";
+
+      if (!LOCAL_FALLBACK_ENVS.has(rawNodeEnv)) {
+        throw new IntegrationError({
+          code: ERROR_CODES.PROVIDER_NOT_CONFIGURED,
+          message: "OAUTH_CALLBACK_BASE_URL must be configured in production",
+          platform: normalizedPlatform,
+        });
+      }
+
+      baseToUse = DEFAULT_DEV_CALLBACK_BASE_URL;
+    }
+
+    const parsedBase = validateStrictCallbackUrl(baseToUse, normalizedPlatform);
+    const trimmedPath = parsedBase.pathname.replace(/\/+$/, "");
+    parsedBase.pathname = `${trimmedPath}/${normalizedPlatform}/callback`;
+
+    return parsedBase.toString();
+  }
+
+  function listAvailablePlatforms() {
+    return registry.listRegisteredPlatforms().map((platform) => {
+      const adapter = registry.get(platform);
+      const capabilities = createPlatformCapabilities(adapter.getCapabilities());
+      return {
+        ...capabilities,
+        configured: Boolean(
+          typeof adapter.isConfigured === "function"
+            ? adapter.isConfigured(env)
+            : true
+        ),
+      };
+    });
+  }
+
+  async function initiateConnection({
+    userId,
+    workspaceId,
+    platform,
+    scopes,
+    usePkce = false,
+  } = {}) {
+    assertValidObjectId(userId, "userId");
+    assertValidObjectId(workspaceId, "workspaceId");
+
+    const normalizedPlatform = normalizePlatformIdentifier(platform);
+    const adapter = registry.get(normalizedPlatform);
+
+    if (
+      typeof adapter.isConfigured === "function" &&
+      !adapter.isConfigured(env)
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.PROVIDER_NOT_CONFIGURED,
+        platform: normalizedPlatform,
+      });
+    }
+
+    const redirectUri = resolveRedirectUri(normalizedPlatform);
+    const capabilities = adapter.getCapabilities();
+    const shouldUsePkce = Boolean(capabilities.oauth.requiresPkce || usePkce);
+    const pkce = shouldUsePkce ? generatePkcePair() : null;
+
+    let createdState;
+    try {
+      createdState = await oauthState.createOAuthState({
+        userId,
+        workspaceId,
+        platform: normalizedPlatform,
+        ...(pkce ? { codeVerifier: pkce.codeVerifier } : {}),
+      });
+    } catch (err) {
+      if (err instanceof IntegrationError) {
+        throw err;
+      }
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Failed to initialize OAuth state",
+        platform: normalizedPlatform,
+      });
+    }
+
+    let authResult;
+    try {
+      const rawAuth = await adapter.getAuthorizationUrl({
+        state: createdState.state,
+        redirectUri,
+        ...(scopes !== undefined ? { scopes } : {}),
+        ...(pkce
+          ? {
+              codeChallenge: pkce.codeChallenge,
+              codeChallengeMethod: pkce.codeChallengeMethod,
+            }
+          : {}),
+      });
+
+      authResult = normalizeAuthorizationUrlResult(rawAuth, {
+        platform: normalizedPlatform,
+      });
+    } catch (err) {
+      throw normalizeProviderError(err, { platform: normalizedPlatform });
+    }
+
+    return {
+      platform: normalizedPlatform,
+      authorizationUrl: authResult.authorizationUrl,
+      state: createdState.state,
+      expiresAt: createdState.expiresAt,
+      scopes: authResult.scopes,
+      usesPkce: authResult.usesPkce,
+    };
+  }
+
+  function applyConnectedState(account, { userId, profile, tokens, syncedAt }) {
+    account.connectedBy = userId;
+    account.accountName = profile.accountName;
+    account.username = profile.username;
+    account.accountType = profile.accountType;
+    account.avatarUrl = profile.avatarUrl;
+    account.profileUrl = profile.profileUrl;
+    account.isMock = profile.isMock;
+    account.scopes = tokens.scopes;
+    account.tokenExpiresAt = tokens.expiresAt;
+    account.status = "connected";
+    account.lastSyncedAt = syncedAt;
+    account.lastHealthCheckAt = syncedAt;
+    account.lastError = null;
+    account.setTokens({
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+    });
+  }
+
+  async function completeOAuthCallback({ platform, code, state, error } = {}) {
+    const normalizedPlatform = normalizePlatformIdentifier(platform);
+    const adapter = registry.get(normalizedPlatform);
+
+    if (
+      typeof adapter.isConfigured === "function" &&
+      !adapter.isConfigured(env)
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.PROVIDER_NOT_CONFIGURED,
+        platform: normalizedPlatform,
+      });
+    }
+
+    // Resolve and validate server-owned redirect URI BEFORE consuming OAuth state
+    const redirectUri = resolveRedirectUri(normalizedPlatform);
+
+    // Validate callback parameters BEFORE consuming OAuth state
+    if (typeof state !== "string" || state.trim().length === 0) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "OAuth state is required",
+        platform: normalizedPlatform,
+      });
+    }
+
+    if (error !== undefined && error !== null && typeof error !== "string") {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "OAuth error parameter must be a string",
+        platform: normalizedPlatform,
+      });
+    }
+
+    if (code !== undefined && code !== null && typeof code !== "string") {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "OAuth authorization code must be a string",
+        platform: normalizedPlatform,
+      });
+    }
+
+    const hasProviderError =
+      typeof error === "string" && error.trim().length > 0;
+    const hasCode = typeof code === "string" && code.trim().length > 0;
+
+    if (!hasProviderError && !hasCode) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "OAuth callback requires an authorization code or error",
+        platform: normalizedPlatform,
+      });
+    }
+
+    let consumedState;
+    try {
+      consumedState = await oauthState.consumeOAuthState(
+        state.trim(),
+        normalizedPlatform
+      );
+    } catch {
+      throw new IntegrationError({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: normalizedPlatform,
+      });
+    }
+
+    // Provider denied or returned an OAuth error: never attempt token exchange
+    if (hasProviderError) {
+      throw normalizeProviderError(
+        { oauthError: error.trim() },
+        {
+          platform: normalizedPlatform,
+          defaultCode: ERROR_CODES.PROVIDER_AUTH_FAILED,
+        }
+      );
+    }
+
+    let tokens;
+    try {
+      const rawTokens = await adapter.exchangeCodeForTokens({
+        code: code.trim(),
+        redirectUri,
+        codeVerifier: consumedState.codeVerifier,
+      });
+
+      tokens = normalizeTokenExchangeResult(rawTokens, {
+        platform: normalizedPlatform,
+      });
+    } catch (err) {
+      throw normalizeProviderError(err, { platform: normalizedPlatform });
+    }
+
+    let profile;
+    try {
+      const rawProfile = await adapter.fetchAccountProfile({
+        accessToken: tokens.accessToken,
+      });
+
+      profile = normalizeAccountProfileResult(rawProfile, {
+        platform: normalizedPlatform,
+      });
+    } catch (err) {
+      throw normalizeProviderError(err, { platform: normalizedPlatform });
+    }
+
+    const syncedAt = new Date(now());
+    const lookup = {
+      workspaceId: consumedState.workspaceId,
+      platform: normalizedPlatform,
+      platformAccountId: profile.platformAccountId,
+    };
+
+    let account = await SocialAccountModel.findOne(lookup).select(
+      "+encryptedAccessToken +encryptedRefreshToken"
+    );
+
+    if (account) {
+      applyConnectedState(account, {
+        userId: consumedState.userId,
+        profile,
+        tokens,
+        syncedAt,
+      });
+      await persistAccountOrThrow(account, normalizedPlatform);
+      return account.toJSON();
+    }
+
+    account = new SocialAccountModel({
+      workspaceId: consumedState.workspaceId,
+      connectedBy: consumedState.userId,
+      platform: normalizedPlatform,
+      platformAccountId: profile.platformAccountId,
+      accountName: profile.accountName,
+    });
+
+    applyConnectedState(account, {
+      userId: consumedState.userId,
+      profile,
+      tokens,
+      syncedAt,
+    });
+
+    try {
+      await account.save();
+      return account.toJSON();
+    } catch (saveErr) {
+      if (isDuplicateKeyError(saveErr)) {
+        const existing = await SocialAccountModel.findOne(lookup).select(
+          "+encryptedAccessToken +encryptedRefreshToken"
+        );
+        if (existing) {
+          applyConnectedState(existing, {
+            userId: consumedState.userId,
+            profile,
+            tokens,
+            syncedAt,
+          });
+          await persistAccountOrThrow(existing, normalizedPlatform);
+          return existing.toJSON();
+        }
+      }
+
+      throw new IntegrationError({
+        code: ERROR_CODES.PROVIDER_ERROR,
+        message: "Failed to persist connected social account",
+        platform: normalizedPlatform,
+      });
+    }
+  }
+
+  async function listWorkspaceAccounts({ workspaceId, platform, status } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+
+    const query = { workspaceId };
+
+    if (platform !== undefined && platform !== null) {
+      query.platform = normalizePlatformIdentifier(platform);
+    }
+
+    if (status !== undefined && status !== null) {
+      if (typeof status !== "string" || status.trim().length === 0) {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: "Invalid social account status filter",
+        });
+      }
+
+      const normalizedStatus = status.trim().toLowerCase();
+      if (!SocialAccountModel.ACCOUNT_STATUSES.includes(normalizedStatus)) {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: "Invalid social account status filter",
+        });
+      }
+
+      query.status = normalizedStatus;
+    }
+
+    const accounts = await SocialAccountModel.find(query).sort({
+      createdAt: -1,
+    });
+
+    return accounts.map((account) => account.toJSON());
+  }
+
+  async function getWorkspaceAccount({ workspaceId, accountId } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+    assertValidObjectId(accountId, "accountId");
+
+    const account = await SocialAccountModel.findOne({
+      _id: accountId,
+      workspaceId,
+    });
+
+    if (!account) {
+      throw new IntegrationError({
+        code: ERROR_CODES.ACCOUNT_NOT_FOUND,
+      });
+    }
+
+    return account.toJSON();
+  }
+
+  async function executeRefresh({ workspaceId, accountId }) {
+    const account = await SocialAccountModel.findOne({
+      _id: accountId,
+      workspaceId,
+    }).select("+encryptedAccessToken +encryptedRefreshToken");
+
+    if (!account) {
+      throw new IntegrationError({
+        code: ERROR_CODES.ACCOUNT_NOT_FOUND,
+      });
+    }
+
+    const platform = account.platform;
+
+    if (account.status === "disconnected") {
+      throw new IntegrationError({
+        code: ERROR_CODES.ACCOUNT_DISCONNECTED,
+        platform,
+      });
+    }
+
+    if (
+      account.status === "error" &&
+      account.lastError ===
+        SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_PERSISTENCE_FAILED]
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.TOKEN_PERSISTENCE_FAILED,
+        platform,
+        retryable: false,
+      });
+    }
+
+    const adapter = registry.get(platform);
+    const capabilities = adapter.getCapabilities();
+
+    if (!capabilities.oauth.supportsRefreshToken) {
+      throw new IntegrationError({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        platform,
+      });
+    }
+
+    let refreshToken;
+    let accessToken;
+    try {
+      refreshToken = account.getRefreshToken();
+      accessToken = account.getAccessToken();
+    } catch {
+      account.status = "expired";
+      account.lastError = SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_EXPIRED];
+      account.lastHealthCheckAt = new Date(now());
+
+      try {
+        await account.save();
+      } catch {
+        // Swallow secondary persistence failure so original auth error surfaces
+      }
+
+      throw new IntegrationError({
+        code: ERROR_CODES.TOKEN_EXPIRED,
+        platform,
+      });
+    }
+
+    if (!refreshToken && !accessToken) {
+      throw new IntegrationError({
+        code: ERROR_CODES.TOKEN_EXPIRED,
+        platform,
+      });
+    }
+
+    let rotated;
+    try {
+      const rawRotated = await adapter.refreshAccessToken({
+        refreshToken,
+        accessToken,
+      });
+
+      rotated = normalizeTokenRefreshResult(rawRotated, { platform });
+    } catch (err) {
+      const normalizedErr = normalizeProviderError(err, { platform });
+
+      let nextStatus = null;
+      if (
+        normalizedErr.code === ERROR_CODES.TOKEN_REVOKED ||
+        normalizedErr.code === ERROR_CODES.INVALID_GRANT
+      ) {
+        nextStatus = "revoked";
+      } else if (normalizedErr.code === ERROR_CODES.TOKEN_EXPIRED) {
+        nextStatus = "expired";
+      } else if (
+        normalizedErr.code === ERROR_CODES.PROVIDER_AUTH_FAILED ||
+        normalizedErr.code === ERROR_CODES.INSUFFICIENT_SCOPES
+      ) {
+        nextStatus = "error";
+      }
+
+      if (nextStatus !== null) {
+        account.status = nextStatus;
+        account.lastError = SAFE_ERROR_MESSAGES[normalizedErr.code];
+        account.lastHealthCheckAt = new Date(now());
+
+        try {
+          await account.save();
+        } catch {
+          // Swallow secondary persistence failure so original auth error surfaces
+        }
+      }
+
+      throw normalizedErr;
+    }
+
+    const syncedAt = new Date(now());
+    const tokenPatch = { accessToken: rotated.accessToken };
+    if (Object.prototype.hasOwnProperty.call(rotated, "refreshToken")) {
+      tokenPatch.refreshToken = rotated.refreshToken;
+    }
+
+    account.setTokens(tokenPatch);
+    account.tokenExpiresAt = rotated.expiresAt;
+    if (rotated.scopes !== undefined) {
+      account.scopes = rotated.scopes;
+    }
+    account.status = "connected";
+    account.lastSyncedAt = syncedAt;
+    account.lastHealthCheckAt = syncedAt;
+    account.lastError = null;
+
+    try {
+      await account.save();
+      return account.toJSON();
+    } catch {
+      // Provider already rotated the token remotely: never retry the old token.
+      // Clear stale tokens and flag account as requiring reconnection.
+      try {
+        await SocialAccountModel.updateOne(
+          { _id: account._id, workspaceId },
+          {
+            $set: {
+              status: "error",
+              lastError:
+                SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_PERSISTENCE_FAILED],
+              lastHealthCheckAt: new Date(now()),
+              encryptedAccessToken: null,
+              encryptedRefreshToken: null,
+              tokenExpiresAt: null,
+            },
+          }
+        );
+      } catch {
+        // Swallow secondary persistence failure when MongoDB is unavailable
+      }
+
+      throw new IntegrationError({
+        code: ERROR_CODES.TOKEN_PERSISTENCE_FAILED,
+        platform,
+        retryable: false,
+      });
+    }
+  }
+
+  async function refreshAccountToken({ workspaceId, accountId } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+    assertValidObjectId(accountId, "accountId");
+
+    const lockKey = `${workspaceId.toString()}:${accountId.toString()}`;
+
+    if (inFlightRefreshes.has(lockKey)) {
+      return inFlightRefreshes.get(lockKey);
+    }
+
+    const refreshPromise = executeRefresh({ workspaceId, accountId }).finally(
+      () => {
+        inFlightRefreshes.delete(lockKey);
+      }
+    );
+
+    inFlightRefreshes.set(lockKey, refreshPromise);
+    return refreshPromise;
+  }
+
+  async function checkAccountHealth({ workspaceId, accountId } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+    assertValidObjectId(accountId, "accountId");
+
+    const account = await SocialAccountModel.findOne({
+      _id: accountId,
+      workspaceId,
+    }).select("+encryptedAccessToken");
+
+    if (!account) {
+      throw new IntegrationError({
+        code: ERROR_CODES.ACCOUNT_NOT_FOUND,
+      });
+    }
+
+    const platform = account.platform;
+    const checkedAt = new Date(now());
+
+    if (account.status === "disconnected") {
+      return {
+        account: account.toJSON(),
+        health: {
+          healthy: false,
+          status: "disconnected",
+          checkedAt,
+          errorCode: ERROR_CODES.ACCOUNT_DISCONNECTED,
+          message: SAFE_ERROR_MESSAGES[ERROR_CODES.ACCOUNT_DISCONNECTED],
+        },
+      };
+    }
+
+    const adapter = registry.get(platform);
+
+    let accessToken = null;
+    let decryptFailed = false;
+    try {
+      accessToken = account.getAccessToken();
+    } catch {
+      decryptFailed = true;
+    }
+
+    let health;
+
+    if (decryptFailed || !accessToken) {
+      health = normalizeHealthCheckResult(
+        {
+          healthy: false,
+          status: "expired",
+          checkedAt,
+          errorCode: ERROR_CODES.TOKEN_EXPIRED,
+        },
+        { platform }
+      );
+    } else {
+      try {
+        const rawHealth = await adapter.checkHealth({
+          accessToken,
+          platformAccountId: account.platformAccountId,
+        });
+
+        health = normalizeHealthCheckResult(rawHealth, { platform });
+      } catch (err) {
+        const normalizedErr = normalizeProviderError(err, { platform });
+        const mappedStatus =
+          normalizedErr.code === ERROR_CODES.TOKEN_REVOKED
+            ? "revoked"
+            : normalizedErr.code === ERROR_CODES.TOKEN_EXPIRED
+              ? "expired"
+              : "error";
+
+        health = normalizeHealthCheckResult(
+          {
+            healthy: false,
+            status: mappedStatus,
+            checkedAt,
+            errorCode: normalizedErr.code,
+          },
+          { platform }
+        );
+      }
+    }
+
+    account.status = health.status;
+    account.lastHealthCheckAt = health.checkedAt;
+    account.lastError = health.healthy ? null : health.message;
+
+    await persistAccountOrThrow(account, platform);
+
+    return {
+      account: account.toJSON(),
+      health,
+    };
+  }
+
+  async function disconnectAccount({ workspaceId, accountId } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+    assertValidObjectId(accountId, "accountId");
+
+    const account = await SocialAccountModel.findOne({
+      _id: accountId,
+      workspaceId,
+    }).select("+encryptedAccessToken +encryptedRefreshToken");
+
+    if (!account) {
+      throw new IntegrationError({
+        code: ERROR_CODES.ACCOUNT_NOT_FOUND,
+      });
+    }
+
+    if (account.status === "disconnected") {
+      if (account.encryptedAccessToken || account.encryptedRefreshToken) {
+        account.clearTokens();
+        await persistAccountOrThrow(account, account.platform);
+      }
+      return {
+        account: account.toJSON(),
+        remoteRevoked: false,
+      };
+    }
+
+    let remoteRevoked = false;
+
+    if (registry.has(account.platform)) {
+      const adapter = registry.get(account.platform);
+      const capabilities = adapter.getCapabilities();
+
+      if (capabilities.oauth.supportsTokenRevocation) {
+        let accessToken = null;
+        let refreshToken = null;
+
+        try {
+          accessToken = account.getAccessToken();
+        } catch {
+          accessToken = null;
+        }
+
+        try {
+          refreshToken = account.getRefreshToken();
+        } catch {
+          refreshToken = null;
+        }
+
+        if (accessToken || refreshToken) {
+          try {
+            const revokeRes = await adapter.revokeToken({
+              accessToken,
+              refreshToken,
+            });
+            remoteRevoked = Boolean(revokeRes?.revoked);
+          } catch {
+            // Remote revocation is best-effort; local token erasure must still complete
+            remoteRevoked = false;
+          }
+        }
+      }
+    }
+
+    account.clearTokens();
+    account.status = "disconnected";
+    account.lastError = null;
+
+    await persistAccountOrThrow(account, account.platform);
+
+    return {
+      account: account.toJSON(),
+      remoteRevoked,
+    };
+  }
+
+  /**
+   * Backend-internal token accessor for downstream server modules (M4 / M6).
+   * Never expose the returned accessToken to API clients.
+   */
+  async function getValidAccessToken({ workspaceId, accountId } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+    assertValidObjectId(accountId, "accountId");
+
+    let account = await SocialAccountModel.findOne({
+      _id: accountId,
+      workspaceId,
+    }).select("+encryptedAccessToken +encryptedRefreshToken");
+
+    if (!account) {
+      throw new IntegrationError({
+        code: ERROR_CODES.ACCOUNT_NOT_FOUND,
+      });
+    }
+
+    const platform = account.platform;
+
+    if (account.status === "disconnected") {
+      throw new IntegrationError({
+        code: ERROR_CODES.ACCOUNT_DISCONNECTED,
+        platform,
+      });
+    }
+
+    if (account.status === "revoked") {
+      throw new IntegrationError({
+        code: ERROR_CODES.TOKEN_REVOKED,
+        platform,
+      });
+    }
+
+    if (account.status === "error") {
+      if (
+        account.lastError ===
+        SAFE_ERROR_MESSAGES[ERROR_CODES.TOKEN_PERSISTENCE_FAILED]
+      ) {
+        throw new IntegrationError({
+          code: ERROR_CODES.TOKEN_PERSISTENCE_FAILED,
+          platform,
+          retryable: false,
+        });
+      }
+
+      if (!account.encryptedAccessToken) {
+        throw new IntegrationError({
+          code: ERROR_CODES.TOKEN_EXPIRED,
+          platform,
+        });
+      }
+    }
+
+    const nowMs = now();
+    const expiresAtMs =
+      account.tokenExpiresAt instanceof Date
+        ? account.tokenExpiresAt.getTime()
+        : null;
+    const isExpired =
+      account.status === "expired" ||
+      (expiresAtMs !== null && expiresAtMs <= nowMs);
+    const needsRefresh =
+      isExpired ||
+      account.status === "expiring" ||
+      (expiresAtMs !== null && expiresAtMs - nowMs <= refreshBufferMs);
+
+    if (needsRefresh) {
+      const adapter = registry.get(platform);
+      const canRefresh =
+        adapter.getCapabilities().oauth.supportsRefreshToken &&
+        Boolean(account.encryptedRefreshToken);
+
+      if (canRefresh) {
+        await refreshAccountToken({ workspaceId, accountId });
+
+        account = await SocialAccountModel.findOne({
+          _id: accountId,
+          workspaceId,
+        }).select("+encryptedAccessToken");
+
+        if (!account) {
+          throw new IntegrationError({
+            code: ERROR_CODES.ACCOUNT_NOT_FOUND,
+          });
+        }
+      } else if (isExpired) {
+        throw new IntegrationError({
+          code: ERROR_CODES.TOKEN_EXPIRED,
+          platform,
+        });
+      }
+    }
+
+    let accessToken;
+    try {
+      accessToken = account.getAccessToken();
+    } catch {
+      throw new IntegrationError({
+        code: ERROR_CODES.TOKEN_EXPIRED,
+        platform,
+      });
+    }
+
+    if (!accessToken) {
+      throw new IntegrationError({
+        code: ERROR_CODES.TOKEN_EXPIRED,
+        platform,
+      });
+    }
+
+    return {
+      accessToken,
+      platform,
+      platformAccountId: account.platformAccountId,
+      account: account.toJSON(),
+    };
+  }
+
+  return Object.freeze({
+    resolveRedirectUri,
+    listAvailablePlatforms,
+    initiateConnection,
+    completeOAuthCallback,
+    listWorkspaceAccounts,
+    getWorkspaceAccount,
+    refreshAccountToken,
+    checkAccountHealth,
+    disconnectAccount,
+    getValidAccessToken,
+  });
+}
+
+const defaultSocialAccountService = createSocialAccountService();
+
+module.exports = {
+  DEFAULT_DEV_CALLBACK_BASE_URL,
+  DEFAULT_REFRESH_BUFFER_MS,
+  createSocialAccountService,
+  ...defaultSocialAccountService,
+};
