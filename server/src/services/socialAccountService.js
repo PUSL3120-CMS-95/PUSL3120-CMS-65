@@ -23,6 +23,7 @@ const {
 
 const DEFAULT_DEV_CALLBACK_BASE_URL = "http://localhost:5000/api/social-accounts";
 const DEFAULT_REFRESH_BUFFER_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_ACCOUNT_BATCH_SIZE = 100;
 const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
 const LOCAL_FALLBACK_ENVS = new Set(["development", "test"]);
 
@@ -508,6 +509,53 @@ function createSocialAccountService({
     return account.toJSON();
   }
 
+  async function getAccountsByIds({ workspaceId, accountIds } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+
+    if (!Array.isArray(accountIds)) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "accountIds must be an array",
+      });
+    }
+
+    if (accountIds.length > MAX_ACCOUNT_BATCH_SIZE) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Too many accountIds requested",
+      });
+    }
+
+    if (accountIds.length === 0) {
+      return [];
+    }
+
+    const uniqueIds = [];
+    const seen = new Set();
+
+    for (const accountId of accountIds) {
+      assertValidObjectId(accountId, "accountId");
+      const normalizedId = accountId.toString().toLowerCase();
+      if (!seen.has(normalizedId)) {
+        seen.add(normalizedId);
+        uniqueIds.push(normalizedId);
+      }
+    }
+
+    const accounts = await SocialAccountModel.find({
+      _id: { $in: uniqueIds },
+      workspaceId,
+    });
+
+    const accountsById = new Map();
+    for (const account of accounts) {
+      const serialized = account.toJSON();
+      accountsById.set(serialized._id.toString().toLowerCase(), serialized);
+    }
+
+    return uniqueIds.map((id) => accountsById.get(id)).filter(Boolean);
+  }
+
   async function executeRefresh({ workspaceId, accountId }) {
     const account = await SocialAccountModel.findOne({
       _id: accountId,
@@ -986,6 +1034,7 @@ function createSocialAccountService({
     completeOAuthCallback,
     listWorkspaceAccounts,
     getWorkspaceAccount,
+    getAccountsByIds,
     refreshAccountToken,
     checkAccountHealth,
     disconnectAccount,
@@ -998,6 +1047,7 @@ const defaultSocialAccountService = createSocialAccountService();
 module.exports = {
   DEFAULT_DEV_CALLBACK_BASE_URL,
   DEFAULT_REFRESH_BUFFER_MS,
+  MAX_ACCOUNT_BATCH_SIZE,
   createSocialAccountService,
   ...defaultSocialAccountService,
 };

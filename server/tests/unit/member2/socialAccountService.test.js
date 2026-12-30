@@ -24,7 +24,9 @@ const {
   IntegrationError,
 } = require("../../../src/services/platforms/integrationError");
 const {
+  MAX_ACCOUNT_BATCH_SIZE,
   createSocialAccountService,
+  getAccountsByIds: defaultGetAccountsByIds,
 } = require("../../../src/services/socialAccountService");
 
 /**
@@ -39,6 +41,30 @@ function createMockSocialAccountModel() {
     return Object.entries(filter).every(([key, value]) => {
       if (value === undefined) return true;
       const docVal = doc[key];
+      if (
+        value &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        !(value instanceof mongoose.Types.ObjectId) &&
+        Array.isArray(value.$in)
+      ) {
+        const normalizedDocVal =
+          docVal instanceof mongoose.Types.ObjectId
+            ? docVal.toString().toLowerCase()
+            : typeof docVal === "string"
+              ? docVal.toLowerCase()
+              : docVal;
+
+        return value.$in.some((candidate) => {
+          const normalizedCandidate =
+            candidate instanceof mongoose.Types.ObjectId
+              ? candidate.toString().toLowerCase()
+              : typeof candidate === "string"
+                ? candidate.toLowerCase()
+                : candidate;
+          return normalizedDocVal === normalizedCandidate;
+        });
+      }
       if (docVal instanceof mongoose.Types.ObjectId || value instanceof mongoose.Types.ObjectId) {
         return String(docVal) === String(value);
       }
@@ -1398,6 +1424,259 @@ describe("Member 2 - Social Account Orchestration Service", () => {
       expect(JSON.stringify(thrownDisconnect.toSafeJSON())).not.toContain(
         "secret_disconnect_err"
       );
+    });
+  });
+
+  describe("getAccountsByIds()", () => {
+    test("should export MAX_ACCOUNT_BATCH_SIZE = 100 and expose getAccountsByIds on factory and default exports", () => {
+      expect(MAX_ACCOUNT_BATCH_SIZE).toBe(100);
+      expect(typeof service.getAccountsByIds).toBe("function");
+      expect(typeof defaultGetAccountsByIds).toBe("function");
+    });
+
+    test("should retrieve multiple workspace-owned accounts in first-seen request order across statuses", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const { connected: acc1 } = await connectSandboxAccount({
+        workspaceId,
+        accountId: "sandbox_acc_1",
+      });
+      currentTime += 1000;
+      const { connected: acc2 } = await connectSandboxAccount({
+        workspaceId,
+        accountId: "sandbox_acc_2",
+      });
+
+      // Disconnect acc1 to confirm accounts of all workspace statuses are retrievable
+      await service.disconnectAccount({
+        workspaceId,
+        accountId: acc1._id,
+      });
+
+      // Request in reverse order with mixed ObjectId and string inputs
+      const results = await service.getAccountsByIds({
+        workspaceId,
+        accountIds: [acc2._id.toString(), new mongoose.Types.ObjectId(acc1._id)],
+      });
+
+      expect(results).toHaveLength(2);
+      expect(results[0]._id.toString()).toBe(acc2._id.toString());
+      expect(results[0].status).toBe("connected");
+      expect(results[1]._id.toString()).toBe(acc1._id.toString());
+      expect(results[1].status).toBe("disconnected");
+    });
+
+    test("should deduplicate repeated IDs (exact, mixed-case hex, and ObjectId/string) while preserving first-seen order", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const { connected: acc1 } = await connectSandboxAccount({
+        workspaceId,
+        accountId: "sandbox_acc_1",
+      });
+      const { connected: acc2 } = await connectSandboxAccount({
+        workspaceId,
+        accountId: "sandbox_acc_2",
+      });
+
+      const id1 = acc1._id.toString();
+      const id2 = acc2._id.toString();
+      const findSpy = jest.spyOn(MockSocialAccount, "find");
+
+      const results = await service.getAccountsByIds({
+        workspaceId,
+        accountIds: [
+          id2,
+          id1.toUpperCase(),
+          new mongoose.Types.ObjectId(id2),
+          id1,
+          id2.toUpperCase(),
+        ],
+      });
+
+      expect(findSpy).toHaveBeenCalledTimes(1);
+      expect(findSpy).toHaveBeenCalledWith({
+        _id: { $in: [id2.toLowerCase(), id1.toLowerCase()] },
+        workspaceId,
+      });
+      expect(results).toHaveLength(2);
+      expect(results[0]._id.toString()).toBe(id2);
+      expect(results[1]._id.toString()).toBe(id1);
+    });
+
+    test("should return [] for an empty accountIds array without querying the database", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+      const findSpy = jest.spyOn(MockSocialAccount, "find");
+
+      const results = await service.getAccountsByIds({
+        workspaceId,
+        accountIds: [],
+      });
+
+      expect(results).toEqual([]);
+      expect(findSpy).not.toHaveBeenCalled();
+    });
+
+    test("should strictly enforce workspace isolation and omit other-workspace and nonexistent IDs", async () => {
+      const workspaceA = new mongoose.Types.ObjectId();
+      const workspaceB = new mongoose.Types.ObjectId();
+      const nonExistentId = new mongoose.Types.ObjectId().toString();
+
+      const { connected: accA } = await connectSandboxAccount({
+        workspaceId: workspaceA,
+        accountId: "sandbox_acc_1",
+      });
+      const { connected: accB } = await connectSandboxAccount({
+        workspaceId: workspaceB,
+        accountId: "sandbox_acc_1",
+      });
+
+      // Mixed query from Workspace A must return only accA
+      const mixedResults = await service.getAccountsByIds({
+        workspaceId: workspaceA,
+        accountIds: [nonExistentId, accB._id.toString(), accA._id.toString()],
+      });
+
+      expect(mixedResults).toHaveLength(1);
+      expect(mixedResults[0]._id.toString()).toBe(accA._id.toString());
+      expect(mixedResults[0].workspaceId.toString()).toBe(workspaceA.toString());
+
+      // Querying only Workspace B's account from Workspace A returns []
+      const foreignOnlyResults = await service.getAccountsByIds({
+        workspaceId: workspaceA,
+        accountIds: [accB._id.toString()],
+      });
+
+      expect(foreignOnlyResults).toEqual([]);
+    });
+
+    test("should reject malformed workspaceId and invalid accountIds before querying the database", async () => {
+      const validWorkspaceId = new mongoose.Types.ObjectId();
+      const validAccountId = new mongoose.Types.ObjectId().toString();
+      const findSpy = jest.spyOn(MockSocialAccount, "find");
+
+      // Invalid workspaceId values
+      for (const badWorkspaceId of [
+        undefined,
+        null,
+        "",
+        "not-an-objectid",
+        { $ne: null },
+      ]) {
+        await expect(
+          service.getAccountsByIds({
+            workspaceId: badWorkspaceId,
+            accountIds: [validAccountId],
+          })
+        ).rejects.toMatchObject({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          statusCode: 400,
+        });
+      }
+
+      // Non-array accountIds values
+      for (const badContainer of [
+        undefined,
+        null,
+        validAccountId,
+        { $ne: null },
+        123,
+      ]) {
+        await expect(
+          service.getAccountsByIds({
+            workspaceId: validWorkspaceId,
+            accountIds: badContainer,
+          })
+        ).rejects.toMatchObject({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          statusCode: 400,
+        });
+      }
+
+      // Invalid elements inside accountIds array
+      for (const badElement of [
+        "",
+        "invalid-id",
+        ` ${validAccountId} `,
+        null,
+        undefined,
+        [validAccountId],
+        { $ne: null },
+      ]) {
+        await expect(
+          service.getAccountsByIds({
+            workspaceId: validWorkspaceId,
+            accountIds: [validAccountId, badElement],
+          })
+        ).rejects.toMatchObject({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          statusCode: 400,
+        });
+      }
+
+      expect(findSpy).not.toHaveBeenCalled();
+    });
+
+    test("should reject oversized batches exceeding MAX_ACCOUNT_BATCH_SIZE before querying the database and allow exact limit", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+      const findSpy = jest.spyOn(MockSocialAccount, "find");
+
+      const oversized = Array.from(
+        { length: MAX_ACCOUNT_BATCH_SIZE + 1 },
+        () => new mongoose.Types.ObjectId().toString()
+      );
+
+      await expect(
+        service.getAccountsByIds({
+          workspaceId,
+          accountIds: oversized,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        statusCode: 400,
+      });
+
+      expect(findSpy).not.toHaveBeenCalled();
+
+      // Exact limit (100) is permitted
+      const exactBatch = oversized.slice(0, MAX_ACCOUNT_BATCH_SIZE);
+      const result = await service.getAccountsByIds({
+        workspaceId,
+        accountIds: exactBatch,
+      });
+
+      expect(result).toEqual([]);
+      expect(findSpy).toHaveBeenCalledTimes(1);
+    });
+
+    test("should never expose encrypted tokens, plaintext tokens, or __v in returned accounts", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+      const { connected } = await connectSandboxAccount({
+        workspaceId,
+        accountId: "sandbox_acc_1",
+      });
+
+      // Confirm underlying DB record genuinely stores encrypted tokens
+      const stored = MockSocialAccount._docs.get(connected._id.toString());
+      expect(stored.encryptedAccessToken).toMatch(/^v1:/);
+      expect(stored.encryptedRefreshToken).toMatch(/^v1:/);
+
+      const results = await service.getAccountsByIds({
+        workspaceId,
+        accountIds: [connected._id.toString()],
+      });
+
+      expect(results).toHaveLength(1);
+      const account = results[0];
+      expect(account).not.toHaveProperty("encryptedAccessToken");
+      expect(account).not.toHaveProperty("encryptedRefreshToken");
+      expect(account).not.toHaveProperty("accessToken");
+      expect(account).not.toHaveProperty("refreshToken");
+      expect(account).not.toHaveProperty("__v");
+
+      const serialized = JSON.stringify(results);
+      expect(serialized).not.toContain("v1:");
+      expect(serialized).not.toContain("sbx_at_");
+      expect(serialized).not.toContain("sbx_rt_");
     });
   });
 });
