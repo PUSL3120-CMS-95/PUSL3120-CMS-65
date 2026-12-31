@@ -1402,4 +1402,181 @@ describe("Member 2 - Sandbox Platform Adapter", () => {
       });
     });
   });
+
+  describe("Authorization base URL resolution and validation", () => {
+    test("should resolve default fallback to http://localhost:5173/sandbox/authorize when no env or override is set", async () => {
+      const adapter = createSandboxAdapter({ env: {} });
+      const result = await adapter.getAuthorizationUrl({
+        state: VALID_STATE,
+        redirectUri: REDIRECT_URI,
+      });
+
+      const parsed = new URL(result.authorizationUrl);
+      expect(`${parsed.origin}${parsed.pathname}`).toBe(
+        "http://localhost:5173/sandbox/authorize"
+      );
+    });
+
+    test("should resolve to validated ${CLIENT_URL}/sandbox/authorize when CLIENT_URL is configured", async () => {
+      const adapter = createSandboxAdapter({
+        env: { CLIENT_URL: "https://app.omnipost.example/" },
+      });
+      const result = await adapter.getAuthorizationUrl({
+        state: VALID_STATE,
+        redirectUri: REDIRECT_URI,
+      });
+
+      const parsed = new URL(result.authorizationUrl);
+      expect(`${parsed.origin}${parsed.pathname}`).toBe(
+        "https://app.omnipost.example/sandbox/authorize"
+      );
+    });
+
+    test("should prioritize SANDBOX_AUTH_URL over CLIENT_URL", async () => {
+      const adapter = createSandboxAdapter({
+        env: {
+          CLIENT_URL: "https://app.omnipost.example",
+          SANDBOX_AUTH_URL: "https://sandbox.omnipost.example/oauth/consent",
+        },
+      });
+      const result = await adapter.getAuthorizationUrl({
+        state: VALID_STATE,
+        redirectUri: REDIRECT_URI,
+      });
+
+      const parsed = new URL(result.authorizationUrl);
+      expect(`${parsed.origin}${parsed.pathname}`).toBe(
+        "https://sandbox.omnipost.example/oauth/consent"
+      );
+    });
+
+    test("should give explicit constructor authorizeBaseUrl highest priority over env vars", async () => {
+      const adapter = createSandboxAdapter({
+        authorizeBaseUrl: "https://override.omnipost.example/consent",
+        env: {
+          CLIENT_URL: "https://app.omnipost.example",
+          SANDBOX_AUTH_URL: "https://sandbox.omnipost.example/oauth/consent",
+        },
+      });
+      const result = await adapter.getAuthorizationUrl({
+        state: VALID_STATE,
+        redirectUri: REDIRECT_URI,
+      });
+
+      const parsed = new URL(result.authorizationUrl);
+      expect(`${parsed.origin}${parsed.pathname}`).toBe(
+        "https://override.omnipost.example/consent"
+      );
+    });
+
+    test.each([
+      { authorizeBaseUrl: "javascript:alert(1)", env: {} },
+      { authorizeBaseUrl: "https://user:pass@app.omnipost.example/sandbox/authorize", env: {} },
+      { authorizeBaseUrl: "https://app.omnipost.example/sandbox/authorize?foo=bar", env: {} },
+      { authorizeBaseUrl: "https://app.omnipost.example/sandbox/authorize#frag", env: {} },
+      { authorizeBaseUrl: "", env: {} },
+      { env: { SANDBOX_AUTH_URL: "ftp://evil.example/authorize" } },
+      { env: { SANDBOX_AUTH_URL: "https://user:secret@evil.example/authorize" } },
+      { env: { SANDBOX_AUTH_URL: "https://evil.example/authorize?access_token=leak" } },
+      { env: { CLIENT_URL: "javascript:alert(1)" } },
+      { env: { CLIENT_URL: "https://user:pass@app.omnipost.example" } },
+      { env: { CLIENT_URL: "https://app.omnipost.example?next=evil" } },
+      { env: { CLIENT_URL: "https://app.omnipost.example#hash" } },
+    ])(
+      "should reject invalid or unsafe authorize URL config: %p",
+      (options) => {
+        expect(() => createSandboxAdapter(options)).toThrow(IntegrationError);
+        try {
+          createSandboxAdapter(options);
+        } catch (err) {
+          expect(err.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+          expect(err.platform).toBe("sandbox");
+        }
+      }
+    );
+  });
+
+  describe("Strict scope validation", () => {
+    test("uses default scopes when scopes are omitted and deduplicates valid trimmed scopes without broadening", async () => {
+      const adapter = createSandboxAdapter({ env: {} });
+
+      const omittedUrl = await adapter.getAuthorizationUrl({
+        state: VALID_STATE,
+        redirectUri: REDIRECT_URI,
+      });
+      expect(omittedUrl.scopes).toEqual(["sandbox:read", "sandbox:profile"]);
+
+      const omittedCode = adapter.issueAuthorizationCode({
+        redirectUri: REDIRECT_URI,
+      });
+      expect(omittedCode.scopes).toEqual(["sandbox:read", "sandbox:profile"]);
+
+      const dedupedUrl = await adapter.getAuthorizationUrl({
+        state: VALID_STATE,
+        redirectUri: REDIRECT_URI,
+        scopes: [" sandbox:read ", "sandbox:read"],
+      });
+      expect(dedupedUrl.scopes).toEqual(["sandbox:read"]);
+
+      const dedupedCode = adapter.issueAuthorizationCode({
+        redirectUri: REDIRECT_URI,
+        scopes: [" sandbox:read ", "sandbox:read"],
+      });
+      expect(dedupedCode.scopes).toEqual(["sandbox:read"]);
+    });
+
+    test.each([
+      null,
+      "sandbox:read",
+      123,
+      {},
+      [],
+      [""],
+      ["   "],
+      ["sandbox:read", ""],
+      ["sandbox:read", "   "],
+      ["sandbox:read", 123],
+      ["sandbox:read", null],
+      ["sandbox:read", { scope: "sandbox:profile" }],
+      ["sandbox read"],
+      ["sandbox:read\nprofile"],
+      ['sandbox:"read"'],
+      ["sandbox:read\\profile"],
+      Array.from({ length: 26 }, (_, i) => `scope:${i}`),
+      ["a".repeat(101)],
+    ])(
+      "rejects malformed or mixed invalid scopes in both getAuthorizationUrl and issueAuthorizationCode: %p",
+      async (badScopes) => {
+        const adapter = createSandboxAdapter({ env: {} });
+
+        await expect(
+          adapter.getAuthorizationUrl({
+            state: VALID_STATE,
+            redirectUri: REDIRECT_URI,
+            scopes: badScopes,
+          })
+        ).rejects.toMatchObject({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          platform: "sandbox",
+        });
+
+        expect(() =>
+          adapter.issueAuthorizationCode({
+            redirectUri: REDIRECT_URI,
+            scopes: badScopes,
+          })
+        ).toThrow(IntegrationError);
+
+        try {
+          adapter.issueAuthorizationCode({
+            redirectUri: REDIRECT_URI,
+            scopes: badScopes,
+          });
+        } catch (err) {
+          expect(err.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+          expect(err.platform).toBe("sandbox");
+        }
+      }
+    );
+  });
 });

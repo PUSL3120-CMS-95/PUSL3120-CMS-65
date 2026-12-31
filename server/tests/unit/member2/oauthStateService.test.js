@@ -6,6 +6,8 @@ const {
   SUPPORTED_PLATFORMS,
   hashOAuthState,
   createOAuthState,
+  verifyPendingOAuthState,
+  recordPendingOAuthDecision,
   consumeOAuthState,
 } = require("../../../src/services/oauthStateService");
 
@@ -35,6 +37,7 @@ describe("Member 2 - OAuth State Management", () => {
         workspaceId: modelDoc.workspaceId,
         platform: modelDoc.platform,
         encryptedCodeVerifier: modelDoc.encryptedCodeVerifier,
+        consentDecision: modelDoc.consentDecision,
         expiresAt: modelDoc.expiresAt,
         createdAt: new Date(),
       };
@@ -42,6 +45,122 @@ describe("Member 2 - OAuth State Management", () => {
       store.set(saved.stateHash, saved);
       return saved;
     });
+
+    jest.spyOn(OAuthState, "findOne").mockImplementation(async (query) => {
+      const record = store.get(query.stateHash);
+
+      if (!record) {
+        return null;
+      }
+
+      if (
+        query.platform !== undefined &&
+        record.platform !== query.platform
+      ) {
+        return null;
+      }
+
+      if (
+        query.userId !== undefined &&
+        record.userId.toString() !== query.userId.toString()
+      ) {
+        return null;
+      }
+
+      if (
+        query.workspaceId !== undefined &&
+        record.workspaceId.toString() !== query.workspaceId.toString()
+      ) {
+        return null;
+      }
+
+      if (
+        Object.prototype.hasOwnProperty.call(query, "consentDecision") &&
+        record.consentDecision !== query.consentDecision
+      ) {
+        return null;
+      }
+
+      if (
+        query.expiresAt &&
+        query.expiresAt.$gt instanceof Date &&
+        !(record.expiresAt.getTime() > query.expiresAt.$gt.getTime())
+      ) {
+        return null;
+      }
+
+      // Mirror Mongoose select: false default exclusion of stateHash, encryptedCodeVerifier & consentDecision
+      return {
+        _id: record._id,
+        userId: record.userId,
+        workspaceId: record.workspaceId,
+        platform: record.platform,
+        expiresAt: record.expiresAt,
+        createdAt: record.createdAt,
+      };
+    });
+
+    jest
+      .spyOn(OAuthState, "findOneAndUpdate")
+      .mockImplementation(async (query, update) => {
+        // Atomic match & update before any async yield, mirroring MongoDB document lock
+        const record = store.get(query.stateHash);
+
+        if (!record) {
+          return null;
+        }
+
+        if (
+          query.platform !== undefined &&
+          record.platform !== query.platform
+        ) {
+          return null;
+        }
+
+        if (
+          query.userId !== undefined &&
+          record.userId.toString() !== query.userId.toString()
+        ) {
+          return null;
+        }
+
+        if (
+          query.workspaceId !== undefined &&
+          record.workspaceId.toString() !== query.workspaceId.toString()
+        ) {
+          return null;
+        }
+
+        if (
+          Object.prototype.hasOwnProperty.call(query, "consentDecision") &&
+          record.consentDecision !== query.consentDecision
+        ) {
+          return null;
+        }
+
+        if (
+          query.expiresAt &&
+          query.expiresAt.$gt instanceof Date &&
+          !(record.expiresAt.getTime() > query.expiresAt.$gt.getTime())
+        ) {
+          return null;
+        }
+
+        if (update?.$set) {
+          Object.assign(record, update.$set);
+        }
+
+        await new Promise((resolve) => setImmediate(resolve));
+
+        return {
+          _id: record._id,
+          userId: record.userId,
+          workspaceId: record.workspaceId,
+          platform: record.platform,
+          expiresAt: record.expiresAt,
+          createdAt: record.createdAt,
+        };
+      });
 
     jest.spyOn(OAuthState, "findOneAndDelete").mockImplementation((query) => {
       return {
@@ -530,6 +649,365 @@ describe("Member 2 - OAuth State Management", () => {
       );
 
       expect(store.size).toBe(0);
+    });
+  });
+
+  describe("verifyPendingOAuthState() (non-consuming verification)", () => {
+    test("should verify a matching pending state without deleting it or exposing encryptedCodeVerifier", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const pkceVerifier = crypto.randomBytes(32).toString("base64url");
+
+      const { state } = await createOAuthState({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+        codeVerifier: pkceVerifier,
+      });
+
+      expect(store.size).toBe(1);
+
+      const verified = await verifyPendingOAuthState({
+        state,
+        expectedPlatform: "sandbox",
+        userId,
+        workspaceId,
+      });
+
+      expect(verified).toEqual({
+        userId: userId.toString(),
+        workspaceId: workspaceId.toString(),
+        platform: "sandbox",
+        expiresAt: expect.any(Date),
+      });
+
+      // Must never expose sensitive fields
+      expect(verified).not.toHaveProperty("encryptedCodeVerifier");
+      expect(verified).not.toHaveProperty("codeVerifier");
+      expect(verified).not.toHaveProperty("stateHash");
+      expect(JSON.stringify(verified)).not.toContain(pkceVerifier);
+
+      // State must remain persisted in MongoDB and remain consumable once
+      expect(store.size).toBe(1);
+      const consumed = await consumeOAuthState(state, "sandbox");
+      expect(consumed.codeVerifier).toBe(pkceVerifier);
+      expect(store.size).toBe(0);
+    });
+
+    test("should reject wrong user, wrong workspace, wrong platform, and expired state", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const otherUserId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const otherWorkspaceId = new mongoose.Types.ObjectId();
+
+      const { state } = await createOAuthState({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+
+      await expect(
+        verifyPendingOAuthState({
+          state,
+          expectedPlatform: "sandbox",
+          userId: otherUserId,
+          workspaceId,
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+
+      await expect(
+        verifyPendingOAuthState({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId: otherWorkspaceId,
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+
+      await expect(
+        verifyPendingOAuthState({
+          state,
+          expectedPlatform: "linkedin",
+          userId,
+          workspaceId,
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+
+      // Record remains untouched after failed verifications
+      expect(store.size).toBe(1);
+
+      // Mark stored state as expired
+      const storedRecord = store.get(hashOAuthState(state));
+      storedRecord.expiresAt = new Date(Date.now() - 1000);
+
+      await expect(
+        verifyPendingOAuthState({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId,
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+    });
+
+    test("should reject missing or malformed inputs safely", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const validState = crypto.randomBytes(32).toString("hex");
+
+      await expect(verifyPendingOAuthState()).rejects.toThrow(
+        "Platform is required"
+      );
+
+      await expect(
+        verifyPendingOAuthState({
+          state: validState,
+          expectedPlatform: "myspace",
+          userId,
+          workspaceId,
+        })
+      ).rejects.toThrow("Unsupported OAuth platform");
+
+      await expect(
+        verifyPendingOAuthState({
+          state: validState,
+          expectedPlatform: "sandbox",
+          userId: "bad-id",
+          workspaceId,
+        })
+      ).rejects.toThrow("Invalid userId");
+
+      await expect(
+        verifyPendingOAuthState({
+          state: validState,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId: "bad-id",
+        })
+      ).rejects.toThrow("Invalid workspaceId");
+
+      await expect(
+        verifyPendingOAuthState({
+          state: "not-a-64-char-hex",
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId,
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+    });
+  });
+
+  describe("recordPendingOAuthDecision() (atomic persistent single-decision lock)", () => {
+    test("should validate OAuthState consentDecision enum and hide it from toJSON", async () => {
+      const validDoc = new OAuthState({
+        stateHash: "c".repeat(64),
+        userId: new mongoose.Types.ObjectId(),
+        workspaceId: new mongoose.Types.ObjectId(),
+        platform: "sandbox",
+        consentDecision: "approve",
+        expiresAt: new Date(Date.now() + STATE_TTL_MS),
+      });
+      await expect(validDoc.validate()).resolves.toBeUndefined();
+      expect(validDoc.toJSON()).not.toHaveProperty("consentDecision");
+
+      const invalidDoc = new OAuthState({
+        stateHash: "d".repeat(64),
+        userId: new mongoose.Types.ObjectId(),
+        workspaceId: new mongoose.Types.ObjectId(),
+        platform: "sandbox",
+        consentDecision: "grant",
+        expiresAt: new Date(Date.now() + STATE_TTL_MS),
+      });
+      await expect(invalidDoc.validate()).rejects.toThrow();
+    });
+
+    test("should atomically lock a single approval without consuming state or exposing encryptedCodeVerifier", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const pkceVerifier = crypto.randomBytes(32).toString("base64url");
+
+      const { state } = await createOAuthState({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+        codeVerifier: pkceVerifier,
+      });
+
+      const recorded = await recordPendingOAuthDecision({
+        state,
+        expectedPlatform: "sandbox",
+        userId,
+        workspaceId,
+        decision: "approve",
+      });
+
+      expect(recorded).toEqual({
+        userId: userId.toString(),
+        workspaceId: workspaceId.toString(),
+        platform: "sandbox",
+        decision: "approve",
+        expiresAt: expect.any(Date),
+      });
+      expect(recorded).not.toHaveProperty("encryptedCodeVerifier");
+      expect(recorded).not.toHaveProperty("codeVerifier");
+      expect(recorded).not.toHaveProperty("stateHash");
+
+      // Duplicate approval and re-verification must fail
+      await expect(
+        recordPendingOAuthDecision({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId,
+          decision: "approve",
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+
+      await expect(
+        verifyPendingOAuthState({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId,
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+
+      // State remains unconsumed in MongoDB until callback consumes it
+      expect(store.size).toBe(1);
+      const consumed = await consumeOAuthState(state, "sandbox");
+      expect(consumed.codeVerifier).toBe(pkceVerifier);
+      expect(store.size).toBe(0);
+    });
+
+    test("should allow at most one concurrent approval under parallel requests", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const { state } = await createOAuthState({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+
+      const results = await Promise.allSettled([
+        recordPendingOAuthDecision({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId,
+          decision: "approve",
+        }),
+        recordPendingOAuthDecision({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId,
+          decision: "approve",
+        }),
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(store.size).toBe(1);
+    });
+
+    test("should prevent repeated denial and prevent denial followed by approval", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const { state } = await createOAuthState({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+
+      const denied = await recordPendingOAuthDecision({
+        state,
+        expectedPlatform: "sandbox",
+        userId,
+        workspaceId,
+        decision: "deny",
+      });
+      expect(denied.decision).toBe("deny");
+
+      // Repeated denial fails
+      await expect(
+        recordPendingOAuthDecision({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId,
+          decision: "deny",
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+
+      // Denial followed by approval fails
+      await expect(
+        recordPendingOAuthDecision({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId,
+          decision: "approve",
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+
+      // State remains consumable by the callback flow
+      expect(store.size).toBe(1);
+    });
+
+    test("should reject invalid decisions, wrong user/workspace/platform, and expired state", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const { state } = await createOAuthState({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+
+      await expect(
+        recordPendingOAuthDecision({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId,
+          decision: "grant",
+        })
+      ).rejects.toThrow("Invalid OAuth consent decision");
+
+      await expect(
+        recordPendingOAuthDecision({
+          state,
+          expectedPlatform: "sandbox",
+          userId: new mongoose.Types.ObjectId(),
+          workspaceId,
+          decision: "approve",
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+
+      await expect(
+        recordPendingOAuthDecision({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId: new mongoose.Types.ObjectId(),
+          decision: "approve",
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
+
+      store.get(hashOAuthState(state)).expiresAt = new Date(Date.now() - 1000);
+      await expect(
+        recordPendingOAuthDecision({
+          state,
+          expectedPlatform: "sandbox",
+          userId,
+          workspaceId,
+          decision: "approve",
+        })
+      ).rejects.toThrow("Invalid or expired OAuth state");
     });
   });
 });

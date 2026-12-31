@@ -120,10 +120,142 @@ async function consumeOAuthState(state, expectedPlatform) {
   };
 }
 
+const VALID_CONSENT_DECISIONS = new Set(
+  OAuthState.CONSENT_DECISIONS || ["approve", "deny"]
+);
+
+function normalizeConsentDecision(decision) {
+  if (typeof decision !== "string" || decision.trim().length === 0) {
+    throw new Error("Consent decision is required");
+  }
+
+  const normalized = decision.trim().toLowerCase();
+
+  if (!VALID_CONSENT_DECISIONS.has(normalized)) {
+    throw new Error("Invalid OAuth consent decision");
+  }
+
+  return normalized;
+}
+
+async function verifyPendingOAuthState({
+  state,
+  expectedPlatform,
+  userId,
+  workspaceId,
+} = {}) {
+  const normalizedExpectedPlatform = normalizePlatform(expectedPlatform);
+  validateObjectId(userId, "userId");
+  validateObjectId(workspaceId, "workspaceId");
+
+  if (typeof state !== "string" || !STATE_HEX_REGEX.test(state)) {
+    throw new Error("Invalid or expired OAuth state");
+  }
+
+  const stateHash = hashOAuthState(state);
+  const now = new Date();
+
+  const record = await OAuthState.findOne({
+    stateHash,
+    platform: normalizedExpectedPlatform,
+    userId,
+    workspaceId,
+    consentDecision: null,
+    expiresAt: { $gt: now },
+  });
+
+  if (
+    !record ||
+    !(record.expiresAt instanceof Date) ||
+    record.expiresAt.getTime() <= now.getTime() ||
+    !record.userId ||
+    record.userId.toString() !== userId.toString() ||
+    !record.workspaceId ||
+    record.workspaceId.toString() !== workspaceId.toString() ||
+    record.platform !== normalizedExpectedPlatform ||
+    (record.consentDecision !== undefined && record.consentDecision !== null)
+  ) {
+    throw new Error("Invalid or expired OAuth state");
+  }
+
+  return {
+    userId: record.userId.toString(),
+    workspaceId: record.workspaceId.toString(),
+    platform: record.platform,
+    expiresAt: record.expiresAt,
+  };
+}
+
+/**
+ * Atomically records a single consent decision ("approve" or "deny") on a
+ * pending OAuthState document without deleting or consuming it. The callback
+ * flow remains responsible for atomic state consumption and PKCE verification.
+ */
+async function recordPendingOAuthDecision({
+  state,
+  expectedPlatform,
+  userId,
+  workspaceId,
+  decision,
+} = {}) {
+  const normalizedExpectedPlatform = normalizePlatform(expectedPlatform);
+  validateObjectId(userId, "userId");
+  validateObjectId(workspaceId, "workspaceId");
+  const normalizedDecision = normalizeConsentDecision(decision);
+
+  if (typeof state !== "string" || !STATE_HEX_REGEX.test(state)) {
+    throw new Error("Invalid or expired OAuth state");
+  }
+
+  const stateHash = hashOAuthState(state);
+  const now = new Date();
+
+  const record = await OAuthState.findOneAndUpdate(
+    {
+      stateHash,
+      platform: normalizedExpectedPlatform,
+      userId,
+      workspaceId,
+      consentDecision: null,
+      expiresAt: { $gt: now },
+    },
+    {
+      $set: { consentDecision: normalizedDecision },
+    },
+    {
+      new: true,
+    }
+  );
+
+  if (
+    !record ||
+    !(record.expiresAt instanceof Date) ||
+    record.expiresAt.getTime() <= now.getTime() ||
+    !record.userId ||
+    record.userId.toString() !== userId.toString() ||
+    !record.workspaceId ||
+    record.workspaceId.toString() !== workspaceId.toString() ||
+    record.platform !== normalizedExpectedPlatform
+  ) {
+    throw new Error("Invalid or expired OAuth state");
+  }
+
+  return {
+    userId: record.userId.toString(),
+    workspaceId: record.workspaceId.toString(),
+    platform: record.platform,
+    decision: normalizedDecision,
+    expiresAt: record.expiresAt,
+  };
+}
+
 module.exports = {
   STATE_TTL_MS,
   SUPPORTED_PLATFORMS: OAuthState.SUPPORTED_PLATFORMS,
+  CONSENT_DECISIONS: OAuthState.CONSENT_DECISIONS,
   hashOAuthState,
   createOAuthState,
+  verifyPendingOAuthState,
+  recordPendingOAuthDecision,
   consumeOAuthState,
 };
