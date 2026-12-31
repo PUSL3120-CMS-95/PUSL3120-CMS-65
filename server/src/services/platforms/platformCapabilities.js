@@ -160,8 +160,41 @@ function validatePlatformCapabilities(capabilities, expectedPlatform = null) {
     });
   }
 
-  const { maxTextLength, supportedMediaTypes, supportsScheduling } =
-    capabilities.publishing;
+  const {
+    supportsPublishing,
+    supportsTextOnly,
+    maxTextLength,
+    supportedMediaTypes,
+    maxMediaCount,
+    supportsScheduling,
+    supportsDeletePost,
+  } = capabilities.publishing;
+
+  if (
+    supportsPublishing !== undefined &&
+    supportsPublishing !== null &&
+    typeof supportsPublishing !== "boolean"
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.INVALID_CAPABILITIES,
+      message:
+        'Capability field "publishing.supportsPublishing" must be null or a boolean',
+      platform: normalizedPlatform,
+    });
+  }
+
+  if (
+    supportsTextOnly !== undefined &&
+    supportsTextOnly !== null &&
+    typeof supportsTextOnly !== "boolean"
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.INVALID_CAPABILITIES,
+      message:
+        'Capability field "publishing.supportsTextOnly" must be null or a boolean',
+      platform: normalizedPlatform,
+    });
+  }
 
   if (
     maxTextLength !== null &&
@@ -189,11 +222,37 @@ function validatePlatformCapabilities(capabilities, expectedPlatform = null) {
     });
   }
 
+  if (
+    maxMediaCount !== undefined &&
+    maxMediaCount !== null &&
+    (!Number.isInteger(maxMediaCount) || maxMediaCount <= 0)
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.INVALID_CAPABILITIES,
+      message:
+        'Capability field "publishing.maxMediaCount" must be null or a positive integer',
+      platform: normalizedPlatform,
+    });
+  }
+
   if (supportsScheduling !== null && typeof supportsScheduling !== "boolean") {
     throw new IntegrationError({
       code: ERROR_CODES.INVALID_CAPABILITIES,
       message:
         'Capability field "publishing.supportsScheduling" must be null or a boolean',
+      platform: normalizedPlatform,
+    });
+  }
+
+  if (
+    supportsDeletePost !== undefined &&
+    supportsDeletePost !== null &&
+    typeof supportsDeletePost !== "boolean"
+  ) {
+    throw new IntegrationError({
+      code: ERROR_CODES.INVALID_CAPABILITIES,
+      message:
+        'Capability field "publishing.supportsDeletePost" must be null or a boolean',
       platform: normalizedPlatform,
     });
   }
@@ -269,15 +328,31 @@ function createPlatformCapabilities(definition = {}) {
           }
         : healthInput,
     publishing: {
+      supportsPublishing:
+        publishingInput.supportsPublishing === undefined
+          ? null
+          : publishingInput.supportsPublishing,
+      supportsTextOnly:
+        publishingInput.supportsTextOnly === undefined
+          ? null
+          : publishingInput.supportsTextOnly,
       maxTextLength:
         publishingInput.maxTextLength === undefined
           ? null
           : publishingInput.maxTextLength,
       supportedMediaTypes: normalizedMediaTypes,
+      maxMediaCount:
+        publishingInput.maxMediaCount === undefined
+          ? null
+          : publishingInput.maxMediaCount,
       supportsScheduling:
         publishingInput.supportsScheduling === undefined
           ? null
           : publishingInput.supportsScheduling,
+      supportsDeletePost:
+        publishingInput.supportsDeletePost === undefined
+          ? null
+          : publishingInput.supportsDeletePost,
     },
   };
 

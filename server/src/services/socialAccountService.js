@@ -14,16 +14,22 @@ const {
   createPlatformCapabilities,
 } = require("./platforms/platformCapabilities");
 const {
+  validatePublishPayload,
   normalizeAuthorizationUrlResult,
   normalizeTokenExchangeResult,
   normalizeTokenRefreshResult,
   normalizeAccountProfileResult,
   normalizeHealthCheckResult,
+  normalizePublishResult,
+  normalizeDeletePostResult,
 } = require("./platforms/baseAdapter");
 
 const DEFAULT_DEV_CALLBACK_BASE_URL = "http://localhost:5000/api/social-accounts";
 const DEFAULT_REFRESH_BUFFER_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_ACCOUNT_BATCH_SIZE = 100;
+const MAX_PLATFORM_POST_ID_LENGTH = 256;
 const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
+const CONTROL_CHAR_REGEX = /[\x00-\x1F\x7F]/;
 const LOCAL_FALLBACK_ENVS = new Set(["development", "test"]);
 
 function assertValidObjectId(value, fieldName, platform = null) {
@@ -508,6 +514,243 @@ function createSocialAccountService({
     return account.toJSON();
   }
 
+  async function getAccountsByIds({ workspaceId, accountIds } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+
+    if (!Array.isArray(accountIds)) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "accountIds must be an array",
+      });
+    }
+
+    if (accountIds.length > MAX_ACCOUNT_BATCH_SIZE) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Too many accountIds requested",
+      });
+    }
+
+    if (accountIds.length === 0) {
+      return [];
+    }
+
+    const uniqueIds = [];
+    const seen = new Set();
+
+    for (const accountId of accountIds) {
+      assertValidObjectId(accountId, "accountId");
+      const normalizedId = accountId.toString().toLowerCase();
+      if (!seen.has(normalizedId)) {
+        seen.add(normalizedId);
+        uniqueIds.push(normalizedId);
+      }
+    }
+
+    const accounts = await SocialAccountModel.find({
+      _id: { $in: uniqueIds },
+      workspaceId,
+    });
+
+    const accountsById = new Map();
+    for (const account of accounts) {
+      const serialized = account.toJSON();
+      accountsById.set(serialized._id.toString().toLowerCase(), serialized);
+    }
+
+    return uniqueIds.map((id) => accountsById.get(id)).filter(Boolean);
+  }
+
+  function sanitizeValidatedTargetAccount(account) {
+    const sanitized = { ...account };
+    delete sanitized.lastError;
+    delete sanitized.encryptedAccessToken;
+    delete sanitized.encryptedRefreshToken;
+    delete sanitized.__v;
+    return sanitized;
+  }
+
+  function createInvalidTargetEntry(
+    accountId,
+    reason,
+    { status = null, platform = null } = {}
+  ) {
+    return {
+      accountId,
+      reason,
+      message: SAFE_ERROR_MESSAGES[reason],
+      status,
+      platform,
+    };
+  }
+
+  async function validateTargetAccounts({
+    workspaceId,
+    accountIds,
+    requirePublishable = true,
+  } = {}) {
+    if (typeof requirePublishable !== "boolean") {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "requirePublishable must be a boolean",
+      });
+    }
+
+    assertValidObjectId(workspaceId, "workspaceId");
+
+    if (!Array.isArray(accountIds) || accountIds.length === 0) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "accountIds must be a non-empty array",
+      });
+    }
+
+    const foundAccounts = await getAccountsByIds({ workspaceId, accountIds });
+
+    const uniqueIds = [];
+    const seen = new Set();
+    for (const accountId of accountIds) {
+      const normalizedId = accountId.toString().toLowerCase();
+      if (!seen.has(normalizedId)) {
+        seen.add(normalizedId);
+        uniqueIds.push(normalizedId);
+      }
+    }
+
+    const foundById = new Map();
+    for (const account of foundAccounts) {
+      foundById.set(account._id.toString().toLowerCase(), account);
+    }
+
+    const validAccounts = [];
+    const invalidAccounts = [];
+    const nowMs = now();
+
+    for (const accountId of uniqueIds) {
+      const account = foundById.get(accountId);
+
+      if (!account) {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.ACCOUNT_NOT_FOUND)
+        );
+        continue;
+      }
+
+      if (!requirePublishable) {
+        validAccounts.push(sanitizeValidatedTargetAccount(account));
+        continue;
+      }
+
+      const meta = { status: account.status, platform: account.platform };
+
+      if (account.status === "disconnected") {
+        invalidAccounts.push(
+          createInvalidTargetEntry(
+            accountId,
+            ERROR_CODES.ACCOUNT_DISCONNECTED,
+            meta
+          )
+        );
+        continue;
+      }
+
+      if (account.status === "revoked") {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.TOKEN_REVOKED, meta)
+        );
+        continue;
+      }
+
+      if (account.status === "expired") {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.TOKEN_EXPIRED, meta)
+        );
+        continue;
+      }
+
+      if (account.status === "error") {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.PROVIDER_ERROR, meta)
+        );
+        continue;
+      }
+
+      if (account.status !== "connected" && account.status !== "expiring") {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.PROVIDER_ERROR, meta)
+        );
+        continue;
+      }
+
+      if (!registry.has(account.platform)) {
+        invalidAccounts.push(
+          createInvalidTargetEntry(
+            accountId,
+            ERROR_CODES.ADAPTER_NOT_REGISTERED,
+            meta
+          )
+        );
+        continue;
+      }
+
+      const adapter = registry.get(account.platform);
+
+      if (
+        typeof adapter.isConfigured === "function" &&
+        !adapter.isConfigured(env)
+      ) {
+        invalidAccounts.push(
+          createInvalidTargetEntry(
+            accountId,
+            ERROR_CODES.PROVIDER_NOT_CONFIGURED,
+            meta
+          )
+        );
+        continue;
+      }
+
+      const capabilities = adapter.getCapabilities();
+
+      if (capabilities?.publishing?.supportsPublishing === false) {
+        invalidAccounts.push(
+          createInvalidTargetEntry(
+            accountId,
+            ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+            meta
+          )
+        );
+        continue;
+      }
+
+      const expiresAtMs =
+        account.tokenExpiresAt instanceof Date
+          ? account.tokenExpiresAt.getTime()
+          : typeof account.tokenExpiresAt === "string"
+            ? Date.parse(account.tokenExpiresAt)
+            : null;
+      const isPastExpiry =
+        expiresAtMs !== null &&
+        !Number.isNaN(expiresAtMs) &&
+        expiresAtMs <= nowMs;
+
+      if (isPastExpiry && !capabilities?.oauth?.supportsRefreshToken) {
+        invalidAccounts.push(
+          createInvalidTargetEntry(accountId, ERROR_CODES.TOKEN_EXPIRED, meta)
+        );
+        continue;
+      }
+
+      validAccounts.push(sanitizeValidatedTargetAccount(account));
+    }
+
+    return {
+      valid: invalidAccounts.length === 0,
+      requestedCount: uniqueIds.length,
+      validAccounts,
+      invalidAccounts,
+    };
+  }
+
   async function executeRefresh({ workspaceId, accountId }) {
     const account = await SocialAccountModel.findOne({
       _id: accountId,
@@ -979,6 +1222,168 @@ function createSocialAccountService({
     };
   }
 
+  /**
+   * Backend-internal helper returning target validation results alongside
+   * deeply frozen publishing capabilities for each valid workspace account.
+   */
+  async function getPublishingCapabilitiesForAccounts({
+    workspaceId,
+    accountIds,
+  } = {}) {
+    const validation = await validateTargetAccounts({
+      workspaceId,
+      accountIds,
+      requirePublishable: true,
+    });
+
+    const capabilitiesByAccountId = {};
+    for (const account of validation.validAccounts) {
+      const adapter = registry.get(account.platform);
+      const capabilities = createPlatformCapabilities(adapter.getCapabilities());
+      capabilitiesByAccountId[account._id.toString()] = capabilities.publishing;
+    }
+
+    return {
+      valid: validation.valid,
+      requestedCount: validation.requestedCount,
+      validAccounts: validation.validAccounts,
+      invalidAccounts: validation.invalidAccounts,
+      capabilitiesByAccountId,
+    };
+  }
+
+  /**
+   * Backend-internal publishing orchestrator for downstream modules (M3).
+   * Validates workspace ownership, adapter capability (supportsPublishing === true),
+   * and publish payload BEFORE decrypting or refreshing access tokens.
+   */
+  async function publishPostToAccount({
+    workspaceId,
+    accountId,
+    payload,
+  } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+    assertValidObjectId(accountId, "accountId");
+
+    const validation = await validateTargetAccounts({
+      workspaceId,
+      accountIds: [accountId],
+      requirePublishable: true,
+    });
+
+    if (!validation.valid) {
+      const failure = validation.invalidAccounts[0];
+      throw new IntegrationError({
+        code: failure.reason,
+        platform: failure.platform,
+      });
+    }
+
+    const targetAccount = validation.validAccounts[0];
+    const platform = targetAccount.platform;
+    const adapter = registry.get(platform);
+    const capabilities = createPlatformCapabilities(adapter.getCapabilities());
+
+    if (capabilities.publishing.supportsPublishing !== true) {
+      throw new IntegrationError({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        platform,
+      });
+    }
+
+    // Fail-fast payload validation BEFORE decrypting or refreshing credentials
+    const normalizedPayload = validatePublishPayload(payload, capabilities, {
+      now,
+    });
+
+    const { accessToken, platformAccountId } = await getValidAccessToken({
+      workspaceId,
+      accountId,
+    });
+
+    try {
+      const rawResult = await adapter.publishPost({
+        accessToken,
+        platformAccountId,
+        payload: normalizedPayload,
+      });
+
+      return normalizePublishResult(rawResult, { platform });
+    } catch (err) {
+      throw normalizeProviderError(err, { platform });
+    }
+  }
+
+  /**
+   * Backend-internal remote post deletion orchestrator for downstream modules (M3).
+   * Requires supportsDeletePost === true and validates inputs before touching tokens.
+   */
+  async function deletePublishedPostFromAccount({
+    workspaceId,
+    accountId,
+    platformPostId,
+  } = {}) {
+    assertValidObjectId(workspaceId, "workspaceId");
+    assertValidObjectId(accountId, "accountId");
+
+    if (
+      typeof platformPostId !== "string" ||
+      platformPostId.trim().length === 0 ||
+      platformPostId.trim().length > MAX_PLATFORM_POST_ID_LENGTH ||
+      CONTROL_CHAR_REGEX.test(platformPostId.trim())
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Invalid platformPostId",
+      });
+    }
+
+    const trimmedPostId = platformPostId.trim();
+
+    const validation = await validateTargetAccounts({
+      workspaceId,
+      accountIds: [accountId],
+      requirePublishable: true,
+    });
+
+    if (!validation.valid) {
+      const failure = validation.invalidAccounts[0];
+      throw new IntegrationError({
+        code: failure.reason,
+        platform: failure.platform,
+      });
+    }
+
+    const targetAccount = validation.validAccounts[0];
+    const platform = targetAccount.platform;
+    const adapter = registry.get(platform);
+    const capabilities = createPlatformCapabilities(adapter.getCapabilities());
+
+    if (capabilities.publishing.supportsDeletePost !== true) {
+      throw new IntegrationError({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        platform,
+      });
+    }
+
+    const { accessToken, platformAccountId } = await getValidAccessToken({
+      workspaceId,
+      accountId,
+    });
+
+    try {
+      const rawResult = await adapter.deletePublishedPost({
+        accessToken,
+        platformAccountId,
+        platformPostId: trimmedPostId,
+      });
+
+      return normalizeDeletePostResult(rawResult, { platform });
+    } catch (err) {
+      throw normalizeProviderError(err, { platform });
+    }
+  }
+
   return Object.freeze({
     resolveRedirectUri,
     listAvailablePlatforms,
@@ -986,10 +1391,15 @@ function createSocialAccountService({
     completeOAuthCallback,
     listWorkspaceAccounts,
     getWorkspaceAccount,
+    getAccountsByIds,
+    validateTargetAccounts,
     refreshAccountToken,
     checkAccountHealth,
     disconnectAccount,
     getValidAccessToken,
+    getPublishingCapabilitiesForAccounts,
+    publishPostToAccount,
+    deletePublishedPostFromAccount,
   });
 }
 
@@ -998,6 +1408,7 @@ const defaultSocialAccountService = createSocialAccountService();
 module.exports = {
   DEFAULT_DEV_CALLBACK_BASE_URL,
   DEFAULT_REFRESH_BUFFER_MS,
+  MAX_ACCOUNT_BATCH_SIZE,
   createSocialAccountService,
   ...defaultSocialAccountService,
 };

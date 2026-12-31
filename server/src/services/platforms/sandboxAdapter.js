@@ -3,17 +3,38 @@ const { ERROR_CODES, IntegrationError } = require("./integrationError");
 const { createPlatformCapabilities } = require("./platformCapabilities");
 const {
   BasePlatformAdapter,
+  validatePublishPayload,
   normalizeAuthorizationUrlResult,
   normalizeTokenExchangeResult,
   normalizeTokenRefreshResult,
   normalizeAccountProfileResult,
   normalizeHealthCheckResult,
   normalizeRevokeResult,
+  normalizePublishResult,
+  normalizeDeletePostResult,
 } = require("./baseAdapter");
 
 const DEFAULT_AUTHORIZE_BASE_URL =
   "http://localhost:5000/api/integrations/sandbox/authorize";
 const DEFAULT_SCOPES = Object.freeze(["sandbox:read", "sandbox:profile"]);
+const DEFAULT_SANDBOX_MAX_TEXT_LENGTH = 2000;
+const DEFAULT_SANDBOX_MAX_MEDIA_COUNT = 4;
+const DEFAULT_SANDBOX_MEDIA_TYPES = Object.freeze([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+]);
+const SANDBOX_FAILURE_MARKERS = Object.freeze([
+  ["[sandbox:rate_limit]", ERROR_CODES.RATE_LIMITED],
+  ["[sandbox:provider_error]", ERROR_CODES.PROVIDER_ERROR],
+  ["[sandbox:unavailable]", ERROR_CODES.PROVIDER_UNAVAILABLE],
+  ["[sandbox:token_expired]", ERROR_CODES.TOKEN_EXPIRED],
+  ["[sandbox:insufficient_scopes]", ERROR_CODES.INSUFFICIENT_SCOPES],
+]);
 const DEFAULT_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 const DEFAULT_EXPIRING_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 const DEFAULT_AUTH_CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -166,6 +187,7 @@ class SandboxAdapter extends BasePlatformAdapter {
   #authGrants;
   #accessTokens;
   #refreshTokens;
+  #publishedPosts;
 
   constructor({
     authorizeBaseUrl,
@@ -253,6 +275,7 @@ class SandboxAdapter extends BasePlatformAdapter {
     this.#authGrants = new Map();
     this.#accessTokens = new Map();
     this.#refreshTokens = new Map();
+    this.#publishedPosts = new Map();
 
     this.#capabilities = createPlatformCapabilities({
       platform: "sandbox",
@@ -266,6 +289,15 @@ class SandboxAdapter extends BasePlatformAdapter {
       },
       health: {
         supportsHealthCheck: true,
+      },
+      publishing: {
+        supportsPublishing: true,
+        supportsTextOnly: true,
+        maxTextLength: DEFAULT_SANDBOX_MAX_TEXT_LENGTH,
+        supportedMediaTypes: [...DEFAULT_SANDBOX_MEDIA_TYPES],
+        maxMediaCount: DEFAULT_SANDBOX_MAX_MEDIA_COUNT,
+        supportsScheduling: true,
+        supportsDeletePost: true,
       },
     });
   }
@@ -769,6 +801,159 @@ class SandboxAdapter extends BasePlatformAdapter {
     );
   }
 
+  #assertActiveAccessToken(accessToken, platformAccountId = null) {
+    if (typeof accessToken !== "string" || accessToken.trim().length === 0) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Access token is required",
+        platform: "sandbox",
+      });
+    }
+
+    const record = this.#accessTokens.get(accessToken);
+
+    if (!record) {
+      throw new IntegrationError({
+        code: ERROR_CODES.PROVIDER_AUTH_FAILED,
+        platform: "sandbox",
+      });
+    }
+
+    if (record.revoked) {
+      throw new IntegrationError({
+        code: ERROR_CODES.TOKEN_REVOKED,
+        platform: "sandbox",
+      });
+    }
+
+    if (record.expiresAt.getTime() <= this.#now()) {
+      throw new IntegrationError({
+        code: ERROR_CODES.TOKEN_EXPIRED,
+        platform: "sandbox",
+      });
+    }
+
+    if (platformAccountId !== null && platformAccountId !== undefined) {
+      if (
+        typeof platformAccountId !== "string" ||
+        !this.#accounts.has(platformAccountId)
+      ) {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: "Unknown sandbox mock account ID",
+          platform: "sandbox",
+        });
+      }
+
+      if (platformAccountId !== record.accountId) {
+        throw new IntegrationError({
+          code: ERROR_CODES.INSUFFICIENT_SCOPES,
+          message:
+            "Access token is not authorized for the requested sandbox account",
+          platform: "sandbox",
+        });
+      }
+    }
+
+    return record;
+  }
+
+  async publishPost({ accessToken, platformAccountId = null, payload } = {}) {
+    const record = this.#assertActiveAccessToken(
+      accessToken,
+      platformAccountId
+    );
+
+    const normalizedPayload = validatePublishPayload(
+      payload,
+      this.#capabilities,
+      { now: this.#now }
+    );
+
+    for (const [marker, errorCode] of SANDBOX_FAILURE_MARKERS) {
+      if (normalizedPayload.text.includes(marker)) {
+        throw new IntegrationError({
+          code: errorCode,
+          platform: "sandbox",
+        });
+      }
+    }
+
+    const platformPostId = `sbx_post_${crypto.randomBytes(12).toString("hex")}`;
+    const isScheduled = normalizedPayload.scheduledAt !== null;
+    const publishedAt = isScheduled ? null : new Date(this.#now());
+    const scheduledAt = isScheduled ? normalizedPayload.scheduledAt : null;
+    const status = isScheduled ? "scheduled" : "published";
+
+    this.#publishedPosts.set(platformPostId, {
+      platformAccountId: record.accountId,
+      status,
+      publishedAt,
+      scheduledAt,
+    });
+
+    return normalizePublishResult(
+      {
+        platform: "sandbox",
+        platformAccountId: record.accountId,
+        platformPostId,
+        postUrl: `https://sandbox.omnipost.local/posts/${platformPostId}`,
+        status,
+        publishedAt,
+        scheduledAt,
+        isMock: true,
+      },
+      { platform: "sandbox" }
+    );
+  }
+
+  async deletePublishedPost({
+    accessToken,
+    platformAccountId = null,
+    platformPostId,
+  } = {}) {
+    const record = this.#assertActiveAccessToken(
+      accessToken,
+      platformAccountId
+    );
+
+    if (
+      typeof platformPostId !== "string" ||
+      platformPostId.trim().length === 0
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "platformPostId is required",
+        platform: "sandbox",
+      });
+    }
+
+    const trimmedPostId = platformPostId.trim();
+    const existing = this.#publishedPosts.get(trimmedPostId);
+
+    if (!existing) {
+      return normalizeDeletePostResult(
+        { deleted: false, supported: true },
+        { platform: "sandbox" }
+      );
+    }
+
+    if (existing.platformAccountId !== record.accountId) {
+      throw new IntegrationError({
+        code: ERROR_CODES.INSUFFICIENT_SCOPES,
+        message: "Access token is not authorized to delete this sandbox post",
+        platform: "sandbox",
+      });
+    }
+
+    this.#publishedPosts.delete(trimmedPostId);
+
+    return normalizeDeletePostResult(
+      { deleted: true, supported: true },
+      { platform: "sandbox" }
+    );
+  }
+
   #issueTokenPair({ accountId, scopes }) {
     const accessToken = `sbx_at_${crypto.randomBytes(32).toString("hex")}`;
     const refreshToken = `sbx_rt_${crypto.randomBytes(32).toString("hex")}`;
@@ -824,6 +1009,9 @@ function createSandboxAdapter(options) {
 module.exports = {
   DEFAULT_AUTHORIZE_BASE_URL,
   DEFAULT_SCOPES,
+  DEFAULT_SANDBOX_MAX_TEXT_LENGTH,
+  DEFAULT_SANDBOX_MAX_MEDIA_COUNT,
+  DEFAULT_SANDBOX_MEDIA_TYPES,
   DEFAULT_TOKEN_TTL_MS,
   DEFAULT_EXPIRING_WINDOW_MS,
   DEFAULT_AUTH_CODE_TTL_MS,

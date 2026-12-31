@@ -16,12 +16,15 @@ const {
 const {
   BasePlatformAdapter,
   validateAdapterContract,
+  validatePublishPayload,
   normalizeAuthorizationUrlResult,
   normalizeTokenExchangeResult,
   normalizeTokenRefreshResult,
   normalizeAccountProfileResult,
   normalizeHealthCheckResult,
   normalizeRevokeResult,
+  normalizePublishResult,
+  normalizeDeletePostResult,
 } = require("../../../src/services/platforms/baseAdapter");
 const {
   createAdapterRegistry,
@@ -194,9 +197,13 @@ describe("Member 2 - Platform Adapter Architecture", () => {
           supportsHealthCheck: true,
         },
         publishing: {
+          supportsPublishing: null,
+          supportsTextOnly: null,
           maxTextLength: null,
           supportedMediaTypes: [],
+          maxMediaCount: null,
           supportsScheduling: null,
+          supportsDeletePost: null,
         },
       });
 
@@ -246,9 +253,13 @@ describe("Member 2 - Platform Adapter Architecture", () => {
       });
 
       expect(capabilities.publishing).toEqual({
+        supportsPublishing: null,
+        supportsTextOnly: null,
         maxTextLength: 500,
         supportedMediaTypes: ["image/png", "video/mp4"],
+        maxMediaCount: null,
         supportsScheduling: true,
+        supportsDeletePost: null,
       });
       expect(Object.isFrozen(capabilities.publishing.supportedMediaTypes)).toBe(
         true
@@ -1244,6 +1255,341 @@ describe("Member 2 - Platform Adapter Architecture", () => {
       expect(Object.isFrozen(caps.health)).toBe(true);
       expect(Object.isFrozen(caps.publishing)).toBe(true);
       expect(Object.isFrozen(caps.publishing.supportedMediaTypes)).toBe(true);
+    });
+  });
+
+  describe("Task A3.1 - Publishing adapter contract, payload validation, and normalizers", () => {
+    const publishingCaps = createStubCapabilities("sandbox", {
+      publishing: {
+        supportsPublishing: true,
+        supportsTextOnly: true,
+        maxTextLength: 200,
+        supportedMediaTypes: ["image/jpeg", "image/png", "video/mp4"],
+        maxMediaCount: 2,
+        supportsScheduling: true,
+        supportsDeletePost: true,
+      },
+    });
+
+    test("should enforce concrete publishPost() and deletePublishedPost() when advertised in capabilities", async () => {
+      const adapterWithoutPublish = createValidAdapter("facebook", {
+        capabilityOverrides: {
+          publishing: { supportsPublishing: true },
+        },
+      });
+      expect(() => validateAdapterContract(adapterWithoutPublish)).toThrow(
+        IntegrationError
+      );
+
+      const adapterWithoutDelete = createValidAdapter("facebook", {
+        capabilityOverrides: {
+          publishing: { supportsDeletePost: true },
+        },
+      });
+      expect(() => validateAdapterContract(adapterWithoutDelete)).toThrow(
+        IntegrationError
+      );
+
+      // Inherited placeholder methods throw CAPABILITY_NOT_SUPPORTED
+      await expect(adapterWithoutPublish.publishPost()).rejects.toMatchObject({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        statusCode: 501,
+      });
+      await expect(
+        adapterWithoutDelete.deletePublishedPost()
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        statusCode: 501,
+      });
+
+      // Concrete implementations pass contract validation & expose getPublishingCapabilities()
+      const validPubAdapter = createValidAdapter("sandbox", {
+        capabilityOverrides: {
+          publishing: {
+            supportsPublishing: true,
+            supportsDeletePost: true,
+            maxTextLength: 500,
+          },
+        },
+      });
+      validPubAdapter.publishPost = async () => ({
+        platform: "sandbox",
+        platformAccountId: "sandbox_123",
+        platformPostId: "post_1",
+        status: "published",
+        isMock: true,
+      });
+      validPubAdapter.deletePublishedPost = async () => ({
+        deleted: true,
+        supported: true,
+      });
+
+      expect(() => validateAdapterContract(validPubAdapter)).not.toThrow();
+      expect(validPubAdapter.getPublishingCapabilities()).toEqual(
+        validPubAdapter.getCapabilities().publishing
+      );
+    });
+
+    test("should reject invalid new publishing capability types", () => {
+      for (const badPublishing of [
+        { supportsPublishing: "yes" },
+        { supportsTextOnly: 1 },
+        { maxMediaCount: 0 },
+        { maxMediaCount: -2 },
+        { supportsDeletePost: "true" },
+      ]) {
+        expect(() =>
+          createStubCapabilities("facebook", { publishing: badPublishing })
+        ).toThrow(IntegrationError);
+      }
+    });
+
+    test("should validate text, M4 signed media URLs, links, and future scheduledAt while rejecting unsafe URLs and violations", () => {
+      const nowMs = 1_700_000_000_000;
+      const futureDate = new Date(nowMs + 60 * 60 * 1000);
+      const signedMediaUrl =
+        "http://localhost:5000/public/media/507f1f77bcf86cd799439011?expires=1700003600&sig=abc123def456";
+
+      const valid = validatePublishPayload(
+        {
+          text: "  Hello OmniPost  ",
+          media: [
+            {
+              url: signedMediaUrl,
+              mimeType: "IMAGE/PNG",
+              size: 1024,
+              altText: "Launch graphic",
+              width: 1080,
+              height: 1080,
+            },
+          ],
+          linkUrl: "https://omnipost.example.com/launch",
+          scheduledAt: futureDate,
+        },
+        publishingCaps,
+        { now: () => nowMs }
+      );
+
+      expect(valid).toEqual({
+        text: "Hello OmniPost",
+        media: [
+          {
+            url: signedMediaUrl,
+            mimeType: "image/png",
+            size: 1024,
+            altText: "Launch graphic",
+            width: 1080,
+            height: 1080,
+            durationSec: null,
+          },
+        ],
+        linkUrl: "https://omnipost.example.com/launch",
+        scheduledAt: futureDate,
+      });
+
+      // Rejects embedded credentials and OAuth secret params in media URLs
+      for (const badMediaUrl of [
+        "https://user:pass@cdn.example.com/img.png",
+        "https://cdn.example.com/img.png?access_token=secret_tok",
+        "https://cdn.example.com/img.png?client_secret=secret_key",
+        "https://cdn.example.com/img.png#refresh_token=secret_rt",
+        "javascript:alert(1)",
+      ]) {
+        expect(() =>
+          validatePublishPayload(
+            {
+              text: "Hi",
+              media: [{ url: badMediaUrl, mimeType: "image/png" }],
+            },
+            publishingCaps,
+            { now: () => nowMs }
+          )
+        ).toThrow(IntegrationError);
+      }
+
+      // Rejects unsafe linkUrl values (javascript:, embedded credentials, OAuth secrets)
+      for (const badLinkUrl of [
+        "javascript:alert(1)",
+        "https://user:pass@omnipost.example.com/launch",
+        "https://user@omnipost.example.com/launch",
+        "https://omnipost.example.com/launch?access_token=secret_tok",
+        "https://omnipost.example.com/launch?client_secret=secret_key",
+        "https://omnipost.example.com/launch#refresh_token=secret_rt",
+      ]) {
+        expect(() =>
+          validatePublishPayload(
+            {
+              text: "Unsafe link",
+              linkUrl: badLinkUrl,
+            },
+            publishingCaps,
+            { now: () => nowMs }
+          )
+        ).toThrow(IntegrationError);
+      }
+
+      // Rejects empty payload, over-length text, unsupported MIME, excess media count, past scheduledAt, prototype pollution
+      expect(() =>
+        validatePublishPayload({ text: "   " }, publishingCaps, {
+          now: () => nowMs,
+        })
+      ).toThrow(IntegrationError);
+
+      expect(() =>
+        validatePublishPayload(
+          { text: "a".repeat(201) },
+          publishingCaps,
+          { now: () => nowMs }
+        )
+      ).toThrow(IntegrationError);
+
+      expect(() =>
+        validatePublishPayload(
+          {
+            text: "Unsupported video",
+            media: [{ url: signedMediaUrl, mimeType: "application/pdf" }],
+          },
+          publishingCaps,
+          { now: () => nowMs }
+        )
+      ).toThrow(IntegrationError);
+
+      expect(() =>
+        validatePublishPayload(
+          {
+            text: "Too many attachments",
+            media: [
+              { url: signedMediaUrl, mimeType: "image/png" },
+              { url: signedMediaUrl, mimeType: "image/jpeg" },
+              { url: signedMediaUrl, mimeType: "video/mp4" },
+            ],
+          },
+          publishingCaps,
+          { now: () => nowMs }
+        )
+      ).toThrow(IntegrationError);
+
+      expect(() =>
+        validatePublishPayload(
+          { text: "Past schedule", scheduledAt: new Date(nowMs - 1000) },
+          publishingCaps,
+          { now: () => nowMs }
+        )
+      ).toThrow(IntegrationError);
+
+      expect(() =>
+        validatePublishPayload(
+          JSON.parse('{"text":"hi","__proto__":{"polluted":true}}'),
+          publishingCaps,
+          { now: () => nowMs }
+        )
+      ).toThrow(IntegrationError);
+
+      // Media-only platform rejects text-only posts
+      const mediaOnlyCaps = createStubCapabilities("instagram", {
+        publishing: {
+          supportsPublishing: true,
+          supportsTextOnly: false,
+          supportedMediaTypes: ["image/jpeg"],
+          supportsScheduling: false,
+        },
+      });
+      expect(() =>
+        validatePublishPayload({ text: "Text only" }, mediaOnlyCaps, {
+          now: () => nowMs,
+        })
+      ).toThrow(IntegrationError);
+      expect(() =>
+        validatePublishPayload(
+          {
+            text: "With image",
+            media: [{ url: signedMediaUrl, mimeType: "image/jpeg" }],
+            scheduledAt: futureDate,
+          },
+          mediaOnlyCaps,
+          { now: () => nowMs }
+        )
+      ).toThrow(IntegrationError);
+    });
+
+    test("should strictly validate and allowlist normalizePublishResult and normalizeDeletePostResult", () => {
+      const publishedAt = new Date("2026-12-30T10:00:00.000Z");
+      const normalized = normalizePublishResult(
+        {
+          platform: "sandbox",
+          platformAccountId: "sandbox_acc_1",
+          platformPostId: "sbx_post_abc123",
+          postUrl: "https://sandbox.omnipost.local/posts/sbx_post_abc123",
+          status: "published",
+          publishedAt,
+          isMock: true,
+          accessToken: "leaked_access_token",
+          rawSignedUrl: "http://localhost:5000/public/media/1?sig=secret",
+          providerDebug: { internal: true },
+        },
+        { platform: "sandbox" }
+      );
+
+      expect(normalized).toEqual({
+        platform: "sandbox",
+        platformAccountId: "sandbox_acc_1",
+        platformPostId: "sbx_post_abc123",
+        postUrl: "https://sandbox.omnipost.local/posts/sbx_post_abc123",
+        status: "published",
+        publishedAt,
+        scheduledAt: null,
+        isMock: true,
+      });
+      expect(Object.keys(normalized).sort()).toEqual([
+        "isMock",
+        "platform",
+        "platformAccountId",
+        "platformPostId",
+        "postUrl",
+        "publishedAt",
+        "scheduledAt",
+        "status",
+      ]);
+
+      // Rejects invalid publish results
+      expect(() =>
+        normalizePublishResult(null, { platform: "sandbox" })
+      ).toThrow(IntegrationError);
+      expect(() =>
+        normalizePublishResult(
+          {
+            platform: "facebook",
+            platformAccountId: "acc_1",
+            platformPostId: "post_1",
+            status: "published",
+            isMock: false,
+          },
+          { platform: "sandbox" }
+        )
+      ).toThrow(IntegrationError);
+      expect(() =>
+        normalizePublishResult(
+          {
+            platform: "sandbox",
+            platformAccountId: "acc_1",
+            platformPostId: "post_1",
+            status: "scheduled",
+            scheduledAt: null,
+            isMock: true,
+          },
+          { platform: "sandbox" }
+        )
+      ).toThrow(IntegrationError);
+
+      // Strictly validates delete result
+      const del = normalizeDeletePostResult(
+        { deleted: true, supported: true, accessToken: "secret" },
+        { platform: "sandbox" }
+      );
+      expect(del).toEqual({ deleted: true, supported: true });
+      expect(() =>
+        normalizeDeletePostResult({ deleted: "yes", supported: true })
+      ).toThrow(IntegrationError);
     });
   });
 });
