@@ -9,6 +9,8 @@ const SUPPORTED_PLATFORMS = Object.freeze([
   "sandbox",
 ]);
 
+const CONSENT_DECISIONS = Object.freeze(["approve", "deny"]);
+
 const oauthStateSchema = new mongoose.Schema(
   {
     stateHash: {
@@ -47,6 +49,13 @@ const oauthStateSchema = new mongoose.Schema(
       select: false,
     },
 
+    consentDecision: {
+      type: String,
+      enum: [...CONSENT_DECISIONS, null],
+      default: null,
+      select: false,
+    },
+
     expiresAt: {
       type: Date,
       required: true,
@@ -58,6 +67,7 @@ const oauthStateSchema = new mongoose.Schema(
       transform(doc, ret) {
         delete ret.stateHash;
         delete ret.encryptedCodeVerifier;
+        delete ret.consentDecision;
         delete ret.__v;
         return ret;
       },
@@ -70,5 +80,6 @@ oauthStateSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 const OAuthState = mongoose.model("OAuthState", oauthStateSchema);
 OAuthState.SUPPORTED_PLATFORMS = SUPPORTED_PLATFORMS;
+OAuthState.CONSENT_DECISIONS = CONSENT_DECISIONS;
 
 module.exports = OAuthState;

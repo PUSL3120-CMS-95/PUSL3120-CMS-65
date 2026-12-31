@@ -26,6 +26,8 @@ const {
 const {
   MAX_ACCOUNT_BATCH_SIZE,
   createSocialAccountService,
+  getSandboxAuthorizeContext: defaultGetSandboxAuthorizeContext,
+  authorizeSandboxConnection: defaultAuthorizeSandboxConnection,
   getAccountsByIds: defaultGetAccountsByIds,
   validateTargetAccounts: defaultValidateTargetAccounts,
   getPublishingCapabilitiesForAccounts:
@@ -227,6 +229,8 @@ describe("Member 2 - Social Account Orchestration Service", () => {
 
   let stateStore;
   let createStateSpy;
+  let findOneStateSpy;
+  let updateStateSpy;
   let deleteStateSpy;
   let currentTime;
   let registry;
@@ -251,10 +255,70 @@ describe("Member 2 - Social Account Orchestration Service", () => {
           workspaceId: modelDoc.workspaceId,
           platform: modelDoc.platform,
           encryptedCodeVerifier: modelDoc.encryptedCodeVerifier,
+          consentDecision: modelDoc.consentDecision,
           expiresAt: modelDoc.expiresAt,
         };
         stateStore.set(saved.stateHash, saved);
         return saved;
+      });
+
+    findOneStateSpy = jest
+      .spyOn(OAuthState, "findOne")
+      .mockImplementation(async (query) => {
+        const record = stateStore.get(query.stateHash);
+        if (
+          !record ||
+          record.platform !== query.platform ||
+          (query.userId !== undefined &&
+            record.userId.toString() !== query.userId.toString()) ||
+          (query.workspaceId !== undefined &&
+            record.workspaceId.toString() !== query.workspaceId.toString()) ||
+          (Object.prototype.hasOwnProperty.call(query, "consentDecision") &&
+            record.consentDecision !== query.consentDecision) ||
+          !(record.expiresAt.getTime() > query.expiresAt.$gt.getTime())
+        ) {
+          return null;
+        }
+        return {
+          _id: record._id,
+          userId: record.userId,
+          workspaceId: record.workspaceId,
+          platform: record.platform,
+          expiresAt: record.expiresAt,
+        };
+      });
+
+    updateStateSpy = jest
+      .spyOn(OAuthState, "findOneAndUpdate")
+      .mockImplementation(async (query, update) => {
+        const record = stateStore.get(query.stateHash);
+        if (
+          !record ||
+          record.platform !== query.platform ||
+          (query.userId !== undefined &&
+            record.userId.toString() !== query.userId.toString()) ||
+          (query.workspaceId !== undefined &&
+            record.workspaceId.toString() !== query.workspaceId.toString()) ||
+          (Object.prototype.hasOwnProperty.call(query, "consentDecision") &&
+            record.consentDecision !== query.consentDecision) ||
+          !(record.expiresAt.getTime() > query.expiresAt.$gt.getTime())
+        ) {
+          return null;
+        }
+
+        if (update?.$set) {
+          Object.assign(record, update.$set);
+        }
+
+        await new Promise((resolve) => setImmediate(resolve));
+
+        return {
+          _id: record._id,
+          userId: record.userId,
+          workspaceId: record.workspaceId,
+          platform: record.platform,
+          expiresAt: record.expiresAt,
+        };
       });
 
     deleteStateSpy = jest
@@ -295,6 +359,8 @@ describe("Member 2 - Social Account Orchestration Service", () => {
 
   afterEach(() => {
     createStateSpy.mockRestore();
+    findOneStateSpy.mockRestore();
+    updateStateSpy.mockRestore();
     deleteStateSpy.mockRestore();
 
     if (ORIGINAL_KEY === undefined) {
@@ -2855,6 +2921,693 @@ describe("Member 2 - Social Account Orchestration Service", () => {
         statusCode: 501,
       });
       expect(publishPostMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("F5 Stage 1 — Sandbox browser OAuth consent service helpers", () => {
+    test("exports getSandboxAuthorizeContext and authorizeSandboxConnection on default module exports", () => {
+      expect(typeof defaultGetSandboxAuthorizeContext).toBe("function");
+      expect(typeof defaultAuthorizeSandboxConnection).toBe("function");
+    });
+
+    test("getSandboxAuthorizeContext returns safe mock accounts without consuming OAuthState", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const init = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+        usePkce: true,
+      });
+
+      const authUrl = new URL(init.authorizationUrl);
+      const redirectUri = authUrl.searchParams.get("redirect_uri");
+
+      const ctx = await service.getSandboxAuthorizeContext({
+        userId,
+        workspaceId,
+        state: init.state,
+        redirectUri,
+      });
+
+      expect(ctx).toEqual({
+        platform: "sandbox",
+        displayName: "Sandbox",
+        isSandbox: true,
+        expiresAt: expect.any(Date),
+        redirectUri: "http://localhost:5000/api/social-accounts/sandbox/callback",
+        accounts: [
+          expect.objectContaining({
+            platformAccountId: "sandbox_acc_1",
+            accountName: "OmniPost Sandbox Main",
+            username: "@omnipost_sandbox",
+            accountType: "sandbox",
+            isMock: true,
+          }),
+          expect.objectContaining({
+            platformAccountId: "sandbox_acc_2",
+            accountName: "OmniPost Sandbox Brand",
+            username: "@omnipost_sandbox_brand",
+            accountType: "sandbox",
+            isMock: true,
+          }),
+        ],
+      });
+
+      // Sensitive fields must never appear
+      const serialized = JSON.stringify(ctx);
+      expect(serialized).not.toContain("encryptedCodeVerifier");
+      expect(serialized).not.toContain("codeVerifier");
+      expect(serialized).not.toContain("encryptedAccessToken");
+      expect(serialized).not.toContain("accessToken");
+      expect(serialized).not.toContain("refreshToken");
+
+      // OAuthState must still be present (not consumed)
+      expect(stateStore.size).toBe(1);
+    });
+
+    test("getSandboxAuthorizeContext rejects wrong state, wrong user, wrong workspace, and mismatched redirectUri", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const otherUserId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const otherWorkspaceId = new mongoose.Types.ObjectId();
+
+      const init = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+      const redirectUri = new URL(init.authorizationUrl).searchParams.get(
+        "redirect_uri"
+      );
+
+      // Unknown state
+      await expect(
+        service.getSandboxAuthorizeContext({
+          userId,
+          workspaceId,
+          state: crypto.randomBytes(32).toString("hex"),
+          redirectUri,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+
+      // Wrong user
+      await expect(
+        service.getSandboxAuthorizeContext({
+          userId: otherUserId,
+          workspaceId,
+          state: init.state,
+          redirectUri,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+
+      // Wrong workspace
+      await expect(
+        service.getSandboxAuthorizeContext({
+          userId,
+          workspaceId: otherWorkspaceId,
+          state: init.state,
+          redirectUri,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+
+      // Mismatched / untrusted redirect URI
+      await expect(
+        service.getSandboxAuthorizeContext({
+          userId,
+          workspaceId,
+          state: init.state,
+          redirectUri: "https://evil.example/steal-code",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        platform: "sandbox",
+      });
+
+      expect(stateStore.size).toBe(1);
+    });
+
+    test("authorizeSandboxConnection approve issues code via registered adapter for both mock accounts and forwards PKCE cleanly", async () => {
+      const workspaceId = new mongoose.Types.ObjectId();
+      const userId = new mongoose.Types.ObjectId();
+      const issueSpy = jest.spyOn(sandboxAdapter, "issueAuthorizationCode");
+
+      for (const accountId of ["sandbox_acc_1", "sandbox_acc_2"]) {
+        const init = await service.initiateConnection({
+          userId,
+          workspaceId,
+          platform: "sandbox",
+          usePkce: true,
+        });
+
+        const authUrl = new URL(init.authorizationUrl);
+        const redirectUri = authUrl.searchParams.get("redirect_uri");
+        const codeChallenge = authUrl.searchParams.get("code_challenge");
+        const codeChallengeMethod = authUrl.searchParams.get(
+          "code_challenge_method"
+        );
+
+        const decisionResult = await service.authorizeSandboxConnection({
+          userId,
+          workspaceId,
+          state: init.state,
+          redirectUri,
+          decision: "approve",
+          accountId,
+          scopes: ["sandbox:read", "sandbox:profile"],
+          codeChallenge,
+          codeChallengeMethod,
+        });
+
+        expect(decisionResult.platform).toBe("sandbox");
+        expect(decisionResult.decision).toBe("approve");
+        expect(decisionResult.accountId).toBe(accountId);
+        expect(decisionResult).not.toHaveProperty("code");
+        expect(decisionResult).not.toHaveProperty("accessToken");
+        expect(decisionResult).not.toHaveProperty("refreshToken");
+        expect(decisionResult).not.toHaveProperty("codeVerifier");
+
+        // OAuthState must remain unconsumed until callback executes
+        expect(stateStore.size).toBe(1);
+
+        const callbackUrl = new URL(decisionResult.callbackUrl);
+        expect(`${callbackUrl.origin}${callbackUrl.pathname}`).toBe(
+          "http://localhost:5000/api/social-accounts/sandbox/callback"
+        );
+        expect(callbackUrl.searchParams.get("state")).toBe(init.state);
+        const issuedCode = callbackUrl.searchParams.get("code");
+        expect(issuedCode).toMatch(/^sbx_code_/);
+
+        // Complete full OAuth callback using the issued code (verifies PKCE & atomic consumption)
+        const connected = await service.completeOAuthCallback({
+          platform: "sandbox",
+          state: callbackUrl.searchParams.get("state"),
+          code: issuedCode,
+        });
+
+        expect(connected.platform).toBe("sandbox");
+        expect(connected.platformAccountId).toBe(accountId);
+        expect(connected.status).toBe("connected");
+        expect(stateStore.size).toBe(0);
+      }
+
+      expect(issueSpy).toHaveBeenCalledTimes(2);
+      issueSpy.mockRestore();
+    });
+
+    test("authorizeSandboxConnection rejects tampered PKCE challenge during callback verification", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+
+      const init = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+        usePkce: true,
+      });
+
+      const authUrl = new URL(init.authorizationUrl);
+      const redirectUri = authUrl.searchParams.get("redirect_uri");
+      const wrongChallenge = crypto
+        .createHash("sha256")
+        .update("wrong_verifier_value_that_does_not_match", "utf8")
+        .digest("base64url");
+
+      const approved = await service.authorizeSandboxConnection({
+        userId,
+        workspaceId,
+        state: init.state,
+        redirectUri,
+        decision: "approve",
+        accountId: "sandbox_acc_1",
+        codeChallenge: wrongChallenge,
+        codeChallengeMethod: "S256",
+      });
+
+      const callbackUrl = new URL(approved.callbackUrl);
+
+      await expect(
+        service.completeOAuthCallback({
+          platform: "sandbox",
+          state: callbackUrl.searchParams.get("state"),
+          code: callbackUrl.searchParams.get("code"),
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+    });
+
+    test("authorizeSandboxConnection deny returns access_denied callback URL without issuing a code or consuming state", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const issueSpy = jest.spyOn(sandboxAdapter, "issueAuthorizationCode");
+
+      const init = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+        usePkce: true,
+      });
+
+      const redirectUri = new URL(init.authorizationUrl).searchParams.get(
+        "redirect_uri"
+      );
+
+      const denied = await service.authorizeSandboxConnection({
+        userId,
+        workspaceId,
+        state: init.state,
+        redirectUri,
+        decision: "deny",
+      });
+
+      expect(issueSpy).not.toHaveBeenCalled();
+      expect(denied.platform).toBe("sandbox");
+      expect(denied.decision).toBe("deny");
+      expect(stateStore.size).toBe(1);
+
+      const callbackUrl = new URL(denied.callbackUrl);
+      expect(`${callbackUrl.origin}${callbackUrl.pathname}`).toBe(
+        "http://localhost:5000/api/social-accounts/sandbox/callback"
+      );
+      expect(callbackUrl.searchParams.get("state")).toBe(init.state);
+      expect(callbackUrl.searchParams.get("error")).toBe("access_denied");
+      expect(callbackUrl.searchParams.has("code")).toBe(false);
+
+      // Existing callback flow consumes the state and maps access_denied safely
+      await expect(
+        service.completeOAuthCallback({
+          platform: "sandbox",
+          state: callbackUrl.searchParams.get("state"),
+          error: callbackUrl.searchParams.get("error"),
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.PROVIDER_AUTH_FAILED,
+        platform: "sandbox",
+      });
+      expect(stateStore.size).toBe(0);
+
+      issueSpy.mockRestore();
+    });
+
+    test("authorizeSandboxConnection rejects invalid decisions, invalid account IDs, mismatched redirectUri, and cross-workspace state", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const otherWorkspaceId = new mongoose.Types.ObjectId();
+
+      const init = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+      const redirectUri = new URL(init.authorizationUrl).searchParams.get(
+        "redirect_uri"
+      );
+
+      // Invalid decisions
+      for (const badDecision of ["", "allow", "grant", null, undefined, 123]) {
+        await expect(
+          service.authorizeSandboxConnection({
+            userId,
+            workspaceId,
+            state: init.state,
+            redirectUri,
+            decision: badDecision,
+          })
+        ).rejects.toMatchObject({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          platform: "sandbox",
+        });
+      }
+
+      // Invalid account IDs
+      for (const badAccountId of ["unknown_acc", "", "   ", 42]) {
+        await expect(
+          service.authorizeSandboxConnection({
+            userId,
+            workspaceId,
+            state: init.state,
+            redirectUri,
+            decision: "approve",
+            accountId: badAccountId,
+          })
+        ).rejects.toMatchObject({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          platform: "sandbox",
+        });
+      }
+
+      // Untrusted redirectUri
+      await expect(
+        service.authorizeSandboxConnection({
+          userId,
+          workspaceId,
+          state: init.state,
+          redirectUri: "https://attacker.example/callback",
+          decision: "approve",
+          accountId: "sandbox_acc_1",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        platform: "sandbox",
+      });
+
+      // Wrong workspace
+      await expect(
+        service.authorizeSandboxConnection({
+          userId,
+          workspaceId: otherWorkspaceId,
+          state: init.state,
+          redirectUri,
+          decision: "approve",
+          accountId: "sandbox_acc_1",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+
+      expect(stateStore.size).toBe(1);
+    });
+
+    test("authorizeSandboxConnection strictly validates scopes, deduplicates valid scopes, and preserves default scopes when omitted", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const issueSpy = jest.spyOn(sandboxAdapter, "issueAuthorizationCode");
+
+      const init = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+      const redirectUri = new URL(init.authorizationUrl).searchParams.get(
+        "redirect_uri"
+      );
+
+      for (const badScopes of [
+        null,
+        "sandbox:read",
+        123,
+        [],
+        [""],
+        ["   "],
+        ["sandbox:read", 123],
+        ["sandbox:read", "   "],
+        ["sandbox:read", null],
+        ["sandbox read"],
+        ['sandbox:"read"'],
+        ["sandbox:read\\profile"],
+      ]) {
+        await expect(
+          service.authorizeSandboxConnection({
+            userId,
+            workspaceId,
+            state: init.state,
+            redirectUri,
+            decision: "approve",
+            scopes: badScopes,
+          })
+        ).rejects.toMatchObject({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          platform: "sandbox",
+        });
+      }
+
+      // Invalid scope attempts must not issue a code or burn the pending state
+      expect(issueSpy).not.toHaveBeenCalled();
+
+      // Duplicate valid scopes are trimmed and deduplicated without broadening
+      const deduped = await service.authorizeSandboxConnection({
+        userId,
+        workspaceId,
+        state: init.state,
+        redirectUri,
+        decision: "approve",
+        scopes: [" sandbox:read ", "sandbox:read"],
+      });
+      expect(deduped.scopes).toEqual(["sandbox:read"]);
+      expect(issueSpy).toHaveBeenCalledTimes(1);
+
+      // Omitted scopes use default Sandbox scopes
+      const init2 = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+      const omitted = await service.authorizeSandboxConnection({
+        userId,
+        workspaceId,
+        state: init2.state,
+        redirectUri,
+        decision: "approve",
+      });
+      expect(omitted.scopes).toEqual(["sandbox:read", "sandbox:profile"]);
+
+      issueSpy.mockRestore();
+    });
+
+    test("handles empty or invalid mock account lists safely and selects the first account only when non-empty", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const issueSpy = jest.spyOn(sandboxAdapter, "issueAuthorizationCode");
+
+      const init = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+      const redirectUri = new URL(init.authorizationUrl).searchParams.get(
+        "redirect_uri"
+      );
+
+      // Empty account list rejected in both context and approve without issuing code
+      const emptySpy = jest
+        .spyOn(sandboxAdapter, "listMockAccounts")
+        .mockReturnValueOnce([])
+        .mockReturnValueOnce([]);
+
+      await expect(
+        service.getSandboxAuthorizeContext({
+          userId,
+          workspaceId,
+          state: init.state,
+          redirectUri,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.PROVIDER_ERROR,
+        platform: "sandbox",
+      });
+
+      await expect(
+        service.authorizeSandboxConnection({
+          userId,
+          workspaceId,
+          state: init.state,
+          redirectUri,
+          decision: "approve",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.PROVIDER_ERROR,
+        platform: "sandbox",
+      });
+
+      expect(issueSpy).not.toHaveBeenCalled();
+      emptySpy.mockRestore();
+
+      // Unavailable explicit accountId rejected without issuing code or locking state
+      await expect(
+        service.authorizeSandboxConnection({
+          userId,
+          workspaceId,
+          state: init.state,
+          redirectUri,
+          decision: "approve",
+          accountId: "sandbox_acc_999",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        platform: "sandbox",
+      });
+      expect(issueSpy).not.toHaveBeenCalled();
+
+      // Omitted accountId with a non-empty list selects the first mock account
+      const approved = await service.authorizeSandboxConnection({
+        userId,
+        workspaceId,
+        state: init.state,
+        redirectUri,
+        decision: "approve",
+      });
+      expect(approved.accountId).toBe("sandbox_acc_1");
+      expect(issueSpy).toHaveBeenCalledTimes(1);
+
+      issueSpy.mockRestore();
+    });
+
+    test("prevents duplicate approval (sequential & concurrent), repeated denial, and denial followed by approval", async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const workspaceId = new mongoose.Types.ObjectId();
+      const issueSpy = jest.spyOn(sandboxAdapter, "issueAuthorizationCode");
+
+      // 1. Duplicate sequential & concurrent approval issues at most one code
+      const initApprove = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+        usePkce: true,
+      });
+      const authUrl1 = new URL(initApprove.authorizationUrl);
+      const redirectUri = authUrl1.searchParams.get("redirect_uri");
+      const codeChallenge = authUrl1.searchParams.get("code_challenge");
+      const codeChallengeMethod = authUrl1.searchParams.get(
+        "code_challenge_method"
+      );
+
+      const concurrentApprovals = await Promise.allSettled([
+        service.authorizeSandboxConnection({
+          userId,
+          workspaceId,
+          state: initApprove.state,
+          redirectUri,
+          decision: "approve",
+          accountId: "sandbox_acc_1",
+          codeChallenge,
+          codeChallengeMethod,
+        }),
+        service.authorizeSandboxConnection({
+          userId,
+          workspaceId,
+          state: initApprove.state,
+          redirectUri,
+          decision: "approve",
+          accountId: "sandbox_acc_2",
+          codeChallenge,
+          codeChallengeMethod,
+        }),
+      ]);
+
+      const succeeded = concurrentApprovals.filter(
+        (r) => r.status === "fulfilled"
+      );
+      const failed = concurrentApprovals.filter(
+        (r) => r.status === "rejected"
+      );
+      expect(succeeded).toHaveLength(1);
+      expect(failed).toHaveLength(1);
+      expect(failed[0].reason).toMatchObject({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+      expect(issueSpy).toHaveBeenCalledTimes(1);
+
+      // Re-fetching context or approving again after approval is rejected
+      await expect(
+        service.getSandboxAuthorizeContext({
+          userId,
+          workspaceId,
+          state: initApprove.state,
+          redirectUri,
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+
+      await expect(
+        service.authorizeSandboxConnection({
+          userId,
+          workspaceId,
+          state: initApprove.state,
+          redirectUri,
+          decision: "approve",
+          accountId: "sandbox_acc_1",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+      expect(issueSpy).toHaveBeenCalledTimes(1);
+
+      // Callback still consumes the single-use state and completes PKCE exchange
+      const approvedCallbackUrl = new URL(succeeded[0].value.callbackUrl);
+      const connected = await service.completeOAuthCallback({
+        platform: "sandbox",
+        state: approvedCallbackUrl.searchParams.get("state"),
+        code: approvedCallbackUrl.searchParams.get("code"),
+      });
+      expect(connected.status).toBe("connected");
+
+      // 2. Repeated denial and denial followed by approval are rejected without issuing a code
+      issueSpy.mockClear();
+      const initDeny = await service.initiateConnection({
+        userId,
+        workspaceId,
+        platform: "sandbox",
+      });
+
+      const firstDeny = await service.authorizeSandboxConnection({
+        userId,
+        workspaceId,
+        state: initDeny.state,
+        redirectUri,
+        decision: "deny",
+      });
+      expect(firstDeny.decision).toBe("deny");
+
+      await expect(
+        service.authorizeSandboxConnection({
+          userId,
+          workspaceId,
+          state: initDeny.state,
+          redirectUri,
+          decision: "deny",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+
+      await expect(
+        service.authorizeSandboxConnection({
+          userId,
+          workspaceId,
+          state: initDeny.state,
+          redirectUri,
+          decision: "approve",
+          accountId: "sandbox_acc_1",
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+
+      expect(issueSpy).not.toHaveBeenCalled();
+
+      // Callback still consumes the denied state atomically
+      const deniedCallbackUrl = new URL(firstDeny.callbackUrl);
+      await expect(
+        service.completeOAuthCallback({
+          platform: "sandbox",
+          state: deniedCallbackUrl.searchParams.get("state"),
+          error: deniedCallbackUrl.searchParams.get("error"),
+        })
+      ).rejects.toMatchObject({
+        code: ERROR_CODES.PROVIDER_AUTH_FAILED,
+        platform: "sandbox",
+      });
+
+      issueSpy.mockRestore();
     });
   });
 });

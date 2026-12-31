@@ -15,7 +15,8 @@ const {
 } = require("./baseAdapter");
 
 const DEFAULT_AUTHORIZE_BASE_URL =
-  "http://localhost:5000/api/integrations/sandbox/authorize";
+  "http://localhost:5173/sandbox/authorize";
+const DEFAULT_AUTHORIZE_PATH = "/sandbox/authorize";
 const DEFAULT_SCOPES = Object.freeze(["sandbox:read", "sandbox:profile"]);
 const DEFAULT_SANDBOX_MAX_TEXT_LENGTH = 2000;
 const DEFAULT_SANDBOX_MAX_MEDIA_COUNT = 4;
@@ -40,6 +41,9 @@ const DEFAULT_EXPIRING_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 const DEFAULT_AUTH_CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const PKCE_CHALLENGE_REGEX = /^[A-Za-z0-9_-]{43,128}$/;
 const PKCE_VERIFIER_REGEX = /^[A-Za-z0-9._~-]{43,128}$/;
+const VISIBLE_ASCII_SCOPE_REGEX = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
+const MAX_SCOPES_COUNT = 25;
+const MAX_SCOPE_LENGTH = 100;
 
 const DEFAULT_MOCK_ACCOUNTS = Object.freeze([
   Object.freeze({
@@ -62,6 +66,96 @@ const DEFAULT_MOCK_ACCOUNTS = Object.freeze([
   }),
 ]);
 
+function parseSafeAuthorizeBaseUrl(rawUrl, errorMessage) {
+  if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: errorMessage,
+      platform: "sandbox",
+    });
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: errorMessage,
+      platform: "sandbox",
+    });
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: errorMessage,
+      platform: "sandbox",
+    });
+  }
+
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: errorMessage,
+      platform: "sandbox",
+    });
+  }
+
+  if (parsed.search.length > 0 || parsed.hash.length > 0) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: errorMessage,
+      platform: "sandbox",
+    });
+  }
+
+  return parsed;
+}
+
+function resolveAuthorizeBaseUrl({ authorizeBaseUrl, env = process.env } = {}) {
+  // 1. Explicit constructor authorizeBaseUrl (highest priority)
+  if (authorizeBaseUrl !== undefined && authorizeBaseUrl !== null) {
+    return parseSafeAuthorizeBaseUrl(
+      authorizeBaseUrl,
+      "Sandbox authorizeBaseUrl must be a valid http or https URL without credentials, query parameters, or fragments"
+    ).toString();
+  }
+
+  // 2. Environment variable SANDBOX_AUTH_URL
+  const rawSandboxAuthUrl = env?.SANDBOX_AUTH_URL;
+  if (
+    rawSandboxAuthUrl !== undefined &&
+    rawSandboxAuthUrl !== null &&
+    (typeof rawSandboxAuthUrl !== "string" ||
+      rawSandboxAuthUrl.trim().length > 0)
+  ) {
+    return parseSafeAuthorizeBaseUrl(
+      rawSandboxAuthUrl,
+      "SANDBOX_AUTH_URL must be a valid http or https URL without credentials, query parameters, or fragments"
+    ).toString();
+  }
+
+  // 3. Validated ${CLIENT_URL}/sandbox/authorize
+  const rawClientUrl = env?.CLIENT_URL;
+  if (
+    rawClientUrl !== undefined &&
+    rawClientUrl !== null &&
+    (typeof rawClientUrl !== "string" || rawClientUrl.trim().length > 0)
+  ) {
+    const parsedClient = parseSafeAuthorizeBaseUrl(
+      rawClientUrl,
+      "CLIENT_URL must be a valid http or https URL without credentials, query parameters, or fragments"
+    );
+    const trimmedPath = parsedClient.pathname.replace(/\/+$/, "");
+    parsedClient.pathname = `${trimmedPath}${DEFAULT_AUTHORIZE_PATH}`;
+    return parsedClient.toString();
+  }
+
+  // 4. Development/test fallback
+  return DEFAULT_AUTHORIZE_BASE_URL;
+}
+
 function isValidHttpUrl(value) {
   if (typeof value !== "string" || value.trim().length === 0) {
     return false;
@@ -82,28 +176,58 @@ function isValidHttpUrl(value) {
 }
 
 function normalizeScopes(scopes) {
-  if (scopes === undefined || scopes === null) {
+  if (scopes === undefined) {
     return [...DEFAULT_SCOPES];
   }
 
-  if (!Array.isArray(scopes)) {
+  if (!Array.isArray(scopes) || scopes.length === 0) {
     throw new IntegrationError({
       code: ERROR_CODES.VALIDATION_ERROR,
-      message: "Scopes must be an array of strings",
+      message: "Scopes must be a non-empty array of valid scope strings",
       platform: "sandbox",
     });
   }
 
-  const normalized = [
-    ...new Set(
-      scopes
-        .filter((scope) => typeof scope === "string")
-        .map((scope) => scope.trim())
-        .filter((scope) => scope.length > 0)
-    ),
-  ];
+  if (scopes.length > MAX_SCOPES_COUNT) {
+    throw new IntegrationError({
+      code: ERROR_CODES.VALIDATION_ERROR,
+      message: "Too many scopes requested",
+      platform: "sandbox",
+    });
+  }
 
-  return normalized.length > 0 ? normalized : [...DEFAULT_SCOPES];
+  const normalized = [];
+  const seen = new Set();
+
+  for (const scope of scopes) {
+    if (typeof scope !== "string") {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Every scope entry must be a non-empty string",
+        platform: "sandbox",
+      });
+    }
+
+    const trimmed = scope.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > MAX_SCOPE_LENGTH ||
+      !VISIBLE_ASCII_SCOPE_REGEX.test(trimmed)
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Invalid scope entry",
+        platform: "sandbox",
+      });
+    }
+
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+  }
+
+  return normalized;
 }
 
 function validatePkceChallenge(codeChallenge, codeChallengeMethod) {
@@ -191,6 +315,7 @@ class SandboxAdapter extends BasePlatformAdapter {
 
   constructor({
     authorizeBaseUrl,
+    env = process.env,
     tokenTtlMs = DEFAULT_TOKEN_TTL_MS,
     expiringWindowMs = DEFAULT_EXPIRING_WINDOW_MS,
     authCodeTtlMs = DEFAULT_AUTH_CODE_TTL_MS,
@@ -199,18 +324,10 @@ class SandboxAdapter extends BasePlatformAdapter {
   } = {}) {
     super({ platform: "sandbox", requiredEnvVars: [] });
 
-    const resolvedAuthorizeBaseUrl =
-      authorizeBaseUrl ||
-      process.env.SANDBOX_AUTH_URL ||
-      DEFAULT_AUTHORIZE_BASE_URL;
-
-    if (!isValidHttpUrl(resolvedAuthorizeBaseUrl)) {
-      throw new IntegrationError({
-        code: ERROR_CODES.VALIDATION_ERROR,
-        message: "Sandbox authorizeBaseUrl must be a valid http or https URL",
-        platform: "sandbox",
-      });
-    }
+    const resolvedAuthorizeBaseUrl = resolveAuthorizeBaseUrl({
+      authorizeBaseUrl,
+      env,
+    });
 
     if (!Number.isInteger(tokenTtlMs) || tokenTtlMs <= 0) {
       throw new IntegrationError({

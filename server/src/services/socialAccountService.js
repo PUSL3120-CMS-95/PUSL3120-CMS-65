@@ -28,8 +28,12 @@ const DEFAULT_DEV_CALLBACK_BASE_URL = "http://localhost:5000/api/social-accounts
 const DEFAULT_REFRESH_BUFFER_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_ACCOUNT_BATCH_SIZE = 100;
 const MAX_PLATFORM_POST_ID_LENGTH = 256;
+const MAX_SCOPES_COUNT = 25;
+const MAX_SCOPE_LENGTH = 100;
 const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
 const CONTROL_CHAR_REGEX = /[\x00-\x1F\x7F]/;
+const VISIBLE_ASCII_SCOPE_REGEX = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
+const PKCE_CHALLENGE_REGEX = /^[A-Za-z0-9_-]{43,128}$/;
 const LOCAL_FALLBACK_ENVS = new Set(["development", "test"]);
 
 function assertValidObjectId(value, fieldName, platform = null) {
@@ -267,6 +271,363 @@ function createSocialAccountService({
       expiresAt: createdState.expiresAt,
       scopes: authResult.scopes,
       usesPkce: authResult.usesPkce,
+    };
+  }
+
+  function validateStrictSandboxScopes(scopes) {
+    if (scopes === undefined) {
+      return undefined;
+    }
+
+    if (!Array.isArray(scopes) || scopes.length === 0) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Scopes must be a non-empty array of valid scope strings",
+        platform: "sandbox",
+      });
+    }
+
+    if (scopes.length > MAX_SCOPES_COUNT) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Too many scopes requested",
+        platform: "sandbox",
+      });
+    }
+
+    const normalized = [];
+    const seen = new Set();
+
+    for (const scope of scopes) {
+      if (typeof scope !== "string") {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: "Every scope entry must be a non-empty string",
+          platform: "sandbox",
+        });
+      }
+
+      const trimmed = scope.trim();
+      if (
+        trimmed.length === 0 ||
+        trimmed.length > MAX_SCOPE_LENGTH ||
+        !VISIBLE_ASCII_SCOPE_REGEX.test(trimmed)
+      ) {
+        throw new IntegrationError({
+          code: ERROR_CODES.VALIDATION_ERROR,
+          message: "Invalid scope entry",
+          platform: "sandbox",
+        });
+      }
+
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        normalized.push(trimmed);
+      }
+    }
+
+    return normalized;
+  }
+
+  function validateSandboxPkceInputs(codeChallenge, codeChallengeMethod) {
+    const hasChallenge =
+      codeChallenge !== undefined && codeChallenge !== null;
+    const hasMethod =
+      codeChallengeMethod !== undefined && codeChallengeMethod !== null;
+
+    if (!hasChallenge && !hasMethod) {
+      return;
+    }
+
+    if (!hasChallenge && hasMethod) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "PKCE codeChallenge is required when codeChallengeMethod is set",
+        platform: "sandbox",
+      });
+    }
+
+    if (
+      typeof codeChallenge !== "string" ||
+      !PKCE_CHALLENGE_REGEX.test(codeChallenge)
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "PKCE codeChallenge must be a valid base64url S256 challenge",
+        platform: "sandbox",
+      });
+    }
+
+    const resolvedMethod = hasMethod ? codeChallengeMethod : "S256";
+    if (resolvedMethod !== "S256") {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: 'Only PKCE codeChallengeMethod "S256" is supported',
+        platform: "sandbox",
+      });
+    }
+  }
+
+  function getValidSandboxMockAccounts(adapter) {
+    if (typeof adapter.listMockAccounts !== "function") {
+      throw new IntegrationError({
+        code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+        platform: "sandbox",
+      });
+    }
+
+    const rawAccounts = adapter.listMockAccounts();
+    if (!Array.isArray(rawAccounts) || rawAccounts.length === 0) {
+      throw new IntegrationError({
+        code: ERROR_CODES.PROVIDER_ERROR,
+        message: "No sandbox mock accounts are available",
+        platform: "sandbox",
+      });
+    }
+
+    const validatedAccounts = [];
+    for (const account of rawAccounts) {
+      if (
+        !account ||
+        typeof account !== "object" ||
+        Array.isArray(account) ||
+        typeof account.platformAccountId !== "string" ||
+        account.platformAccountId.trim().length === 0 ||
+        typeof account.accountName !== "string" ||
+        account.accountName.trim().length === 0
+      ) {
+        throw new IntegrationError({
+          code: ERROR_CODES.PROVIDER_ERROR,
+          message: "Sandbox adapter returned an invalid mock account list",
+          platform: "sandbox",
+        });
+      }
+
+      validatedAccounts.push({
+        platformAccountId: account.platformAccountId.trim(),
+        accountName: account.accountName.trim(),
+        username: account.username ?? null,
+        accountType: account.accountType,
+        avatarUrl: account.avatarUrl ?? null,
+        profileUrl: account.profileUrl ?? null,
+        isMock: Boolean(account.isMock),
+      });
+    }
+
+    return validatedAccounts;
+  }
+
+  function resolveValidatedSandboxBase({
+    userId,
+    workspaceId,
+    state,
+    redirectUri,
+  }) {
+    assertValidObjectId(userId, "userId", "sandbox");
+    assertValidObjectId(workspaceId, "workspaceId", "sandbox");
+
+    const adapter = registry.get("sandbox");
+
+    if (
+      typeof adapter.isConfigured === "function" &&
+      !adapter.isConfigured(env)
+    ) {
+      throw new IntegrationError({
+        code: ERROR_CODES.PROVIDER_NOT_CONFIGURED,
+        platform: "sandbox",
+      });
+    }
+
+    const trustedRedirectUri = resolveRedirectUri("sandbox");
+    const suppliedRedirectUri = validateStrictCallbackUrl(
+      redirectUri,
+      "sandbox"
+    ).toString();
+
+    if (suppliedRedirectUri !== trustedRedirectUri) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "Redirect URI does not match trusted server callback URL",
+        platform: "sandbox",
+      });
+    }
+
+    if (typeof state !== "string" || state.trim().length === 0) {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "OAuth state is required",
+        platform: "sandbox",
+      });
+    }
+
+    return {
+      adapter,
+      trustedRedirectUri,
+      normalizedState: state.trim(),
+    };
+  }
+
+  async function getSandboxAuthorizeContext({
+    userId,
+    workspaceId,
+    state,
+    redirectUri,
+  } = {}) {
+    const { adapter, trustedRedirectUri, normalizedState } =
+      resolveValidatedSandboxBase({
+        userId,
+        workspaceId,
+        state,
+        redirectUri,
+      });
+
+    let verifiedState;
+    try {
+      verifiedState = await oauthState.verifyPendingOAuthState({
+        state: normalizedState,
+        expectedPlatform: "sandbox",
+        userId,
+        workspaceId,
+      });
+    } catch {
+      throw new IntegrationError({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+    }
+
+    const accounts = getValidSandboxMockAccounts(adapter);
+
+    return {
+      platform: "sandbox",
+      displayName: adapter.getCapabilities().displayName,
+      isSandbox: true,
+      expiresAt: verifiedState.expiresAt,
+      redirectUri: trustedRedirectUri,
+      accounts,
+    };
+  }
+
+  async function authorizeSandboxConnection({
+    userId,
+    workspaceId,
+    state,
+    redirectUri,
+    decision,
+    accountId,
+    scopes,
+    codeChallenge = null,
+    codeChallengeMethod = null,
+  } = {}) {
+    const normalizedDecision =
+      typeof decision === "string" ? decision.trim().toLowerCase() : "";
+
+    if (normalizedDecision !== "approve" && normalizedDecision !== "deny") {
+      throw new IntegrationError({
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: 'Sandbox authorization decision must be "approve" or "deny"',
+        platform: "sandbox",
+      });
+    }
+
+    const { adapter, trustedRedirectUri, normalizedState } =
+      resolveValidatedSandboxBase({
+        userId,
+        workspaceId,
+        state,
+        redirectUri,
+      });
+
+    // Validate all approval inputs and adapter preconditions BEFORE recording the
+    // persistent decision so invalid requests never burn a pending state or issue codes.
+    let validatedScopes;
+    let selectedAccountId;
+
+    if (normalizedDecision === "approve") {
+      if (typeof adapter.issueAuthorizationCode !== "function") {
+        throw new IntegrationError({
+          code: ERROR_CODES.CAPABILITY_NOT_SUPPORTED,
+          platform: "sandbox",
+        });
+      }
+
+      validatedScopes = validateStrictSandboxScopes(scopes);
+      validateSandboxPkceInputs(codeChallenge, codeChallengeMethod);
+
+      const mockAccounts = getValidSandboxMockAccounts(adapter);
+      const validAccountIds = new Set(
+        mockAccounts.map((item) => item.platformAccountId)
+      );
+
+      if (accountId !== undefined && accountId !== null) {
+        if (
+          typeof accountId !== "string" ||
+          accountId.trim().length === 0 ||
+          !validAccountIds.has(accountId.trim())
+        ) {
+          throw new IntegrationError({
+            code: ERROR_CODES.VALIDATION_ERROR,
+            message: "Invalid sandbox mock account ID",
+            platform: "sandbox",
+          });
+        }
+        selectedAccountId = accountId.trim();
+      } else {
+        selectedAccountId = mockAccounts[0].platformAccountId;
+      }
+    }
+
+    // Atomically lock a single decision on the pending MongoDB OAuthState without
+    // consuming it (the OAuth callback remains the sole atomic consumer).
+    try {
+      await oauthState.recordPendingOAuthDecision({
+        state: normalizedState,
+        expectedPlatform: "sandbox",
+        userId,
+        workspaceId,
+        decision: normalizedDecision,
+      });
+    } catch {
+      throw new IntegrationError({
+        code: ERROR_CODES.INVALID_GRANT,
+        platform: "sandbox",
+      });
+    }
+
+    const callbackUrl = new URL(trustedRedirectUri);
+    callbackUrl.searchParams.set("state", normalizedState);
+
+    if (normalizedDecision === "deny") {
+      callbackUrl.searchParams.set("error", "access_denied");
+      return {
+        platform: "sandbox",
+        decision: "deny",
+        callbackUrl: callbackUrl.toString(),
+      };
+    }
+
+    let issued;
+    try {
+      issued = adapter.issueAuthorizationCode({
+        redirectUri: trustedRedirectUri,
+        ...(validatedScopes !== undefined ? { scopes: validatedScopes } : {}),
+        codeChallenge,
+        codeChallengeMethod,
+        accountId: selectedAccountId,
+      });
+    } catch (err) {
+      throw normalizeProviderError(err, { platform: "sandbox" });
+    }
+
+    callbackUrl.searchParams.set("code", issued.code);
+
+    return {
+      platform: "sandbox",
+      decision: "approve",
+      accountId: issued.accountId,
+      scopes: issued.scopes,
+      expiresAt: issued.expiresAt,
+      callbackUrl: callbackUrl.toString(),
     };
   }
 
@@ -1388,6 +1749,8 @@ function createSocialAccountService({
     resolveRedirectUri,
     listAvailablePlatforms,
     initiateConnection,
+    getSandboxAuthorizeContext,
+    authorizeSandboxConnection,
     completeOAuthCallback,
     listWorkspaceAccounts,
     getWorkspaceAccount,
