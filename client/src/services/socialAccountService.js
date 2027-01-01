@@ -55,6 +55,57 @@ async function initiateConnection(platform, { scopes, usePkce } = {}) {
     return response.data.data;
 }
 
+async function getSandboxAuthorizeContext({ state, redirectUri } = {}) {
+    const response = await api.get("/social-accounts/sandbox/authorize", {
+        params: {
+            state,
+            redirectUri,
+        },
+    });
+    return response.data.data;
+}
+
+async function authorizeSandboxConnection({
+    state,
+    redirectUri,
+    decision,
+    accountId,
+    scopes,
+    codeChallenge,
+    codeChallengeMethod,
+} = {}) {
+    const body = {
+        state,
+        redirectUri,
+        decision,
+    };
+
+    if (typeof accountId === "string" && accountId.trim().length > 0) {
+        body.accountId = accountId.trim();
+    }
+
+    if (Array.isArray(scopes) && scopes.length > 0) {
+        body.scopes = scopes;
+    }
+
+    if (typeof codeChallenge === "string" && codeChallenge.length > 0) {
+        body.codeChallenge = codeChallenge;
+
+        if (
+            typeof codeChallengeMethod === "string" &&
+            codeChallengeMethod.length > 0
+        ) {
+            body.codeChallengeMethod = codeChallengeMethod;
+        }
+    }
+
+    const response = await api.post(
+        "/social-accounts/sandbox/authorize",
+        body
+    );
+    return response.data.data;
+}
+
 async function refreshAccountToken(accountId) {
     const response = await api.post(
         `/social-accounts/${encodeURIComponent(accountId)}/refresh`
@@ -81,6 +132,8 @@ const socialAccountService = {
     getAccounts,
     getAccount,
     initiateConnection,
+    getSandboxAuthorizeContext,
+    authorizeSandboxConnection,
     refreshAccountToken,
     checkAccountHealth,
     disconnectAccount,

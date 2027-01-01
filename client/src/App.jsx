@@ -15,6 +15,8 @@ import UserManagement from "./pages/UserManagement";
 import Invitations from "./pages/Invitations";
 import AcceptInvitation from "./pages/AcceptInvitation";
 import Profile from "./pages/Profile";
+import SocialAccounts from "./pages/SocialAccounts";
+import SandboxAuthorize from "./pages/SandboxAuthorize";
 import ProtectedRoute from "./routes/ProtectedRoute";
 
 import "./App.css";
@@ -48,6 +50,11 @@ function App() {
                         />
 
                         <Route
+                            path="/social-accounts"
+                            element={<SocialAccounts />}
+                        />
+
+                        <Route
                             path="/profile"
                             element={<Profile />}
                         />
@@ -58,6 +65,11 @@ function App() {
                             <ProtectedRoute allowedRoles={["admin"]} />
                         }
                     >
+                        <Route
+                            path="/sandbox/authorize"
+                            element={<SandboxAuthorize />}
+                        />
+
                         <Route
                             path="/users"
                             element={<UserManagement />}

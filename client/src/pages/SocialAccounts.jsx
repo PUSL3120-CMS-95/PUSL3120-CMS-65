@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import DashboardLayout from "../layouts/DashboardLayout";
 import { useAuth } from "../hooks/useAuth";
 import socialAccountService, {
@@ -98,6 +98,7 @@ function parseOAuthNotice(searchParams) {
 
 export default function SocialAccounts() {
     const { workspace, hasRole } = useAuth();
+    const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
 
     const isAdmin = hasRole("admin");
@@ -336,18 +337,32 @@ export default function SocialAccounts() {
         setOauthNotice(null);
 
         try {
+            const connectOptions =
+                platformId === "sandbox" ? { usePkce: true } : {};
             const result = await socialAccountService.initiateConnection(
-                platformId
+                platformId,
+                connectOptions
             );
 
             if (!isSafeRedirectUrl(result?.authorizationUrl)) {
                 throw new Error("Invalid authorization URL received");
             }
 
-            const safeTargetUrl = new URL(
-                result.authorizationUrl.trim()
-            ).toString();
-            window.location.assign(safeTargetUrl);
+            const parsedTarget = new URL(result.authorizationUrl.trim());
+
+            if (
+                parsedTarget.origin === window.location.origin &&
+                parsedTarget.pathname === "/sandbox/authorize"
+            ) {
+                busyRef.current = false;
+                if (mountedRef.current) {
+                    setBusyAction(null);
+                }
+                navigate(`${parsedTarget.pathname}${parsedTarget.search}`);
+                return;
+            }
+
+            window.location.assign(parsedTarget.toString());
         } catch (err) {
             if (mountedRef.current) {
                 setError(
