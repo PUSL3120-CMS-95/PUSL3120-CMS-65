@@ -4,8 +4,11 @@ const request = require("supertest");
 const {
   AUTHORIZED_VIEW_ROLES,
   ADMIN_ONLY_ROLES,
+  REQUIRED_CONTROLLER_HANDLERS,
+  REQUIRED_VALIDATORS,
   createConnectRateLimiter,
   createCallbackRateLimiter,
+  createSandboxAuthorizeRateLimiter,
   createSocialAccountRouter,
   defaultSocialAccountRouter,
 } = require("../../../src/routes/socialAccountRoutes");
@@ -22,6 +25,9 @@ const ADMIN_USER_ID = "507f1f77bcf86cd799439011";
 const WORKSPACE_ID = "507f1f77bcf86cd799439022";
 const ACCOUNT_ID = "507f1f77bcf86cd799439033";
 const VALID_STATE = crypto.randomBytes(32).toString("hex");
+const SANDBOX_CALLBACK_URI =
+  "http://localhost:5000/api/social-accounts/sandbox/callback";
+const SANDBOX_AUTHORIZE_GET_PATH = `/api/social-accounts/sandbox/authorize?state=${VALID_STATE}&redirectUri=${encodeURIComponent(SANDBOX_CALLBACK_URI)}`;
 
 const M1_VALID_ROLES = ["admin", "editor", "reviewer", "viewer"];
 
@@ -120,11 +126,37 @@ function createMockService(overrides = {}) {
     getWorkspaceAccount: jest.fn().mockResolvedValue(sampleAccount),
     initiateConnection: jest.fn().mockResolvedValue({
       platform: "sandbox",
-      authorizationUrl: `http://localhost:5000/api/integrations/sandbox/authorize?state=${VALID_STATE}`,
+      authorizationUrl: `http://localhost:5173/sandbox/authorize?state=${VALID_STATE}`,
       state: VALID_STATE,
       expiresAt: new Date("2026-12-29T12:00:00.000Z"),
       scopes: ["sandbox:read", "sandbox:profile"],
       usesPkce: true,
+    }),
+    getSandboxAuthorizeContext: jest.fn().mockResolvedValue({
+      platform: "sandbox",
+      displayName: "Sandbox",
+      isSandbox: true,
+      expiresAt: new Date("2026-12-29T12:00:00.000Z"),
+      redirectUri: SANDBOX_CALLBACK_URI,
+      accounts: [
+        {
+          platformAccountId: "sandbox_acc_1",
+          accountName: "OmniPost Sandbox Main",
+          username: "@omnipost_sandbox",
+          accountType: "sandbox",
+          avatarUrl: "https://sandbox.omnipost.local/avatars/sandbox-main.png",
+          profileUrl: "https://sandbox.omnipost.local/accounts/sandbox_acc_1",
+          isMock: true,
+        },
+      ],
+    }),
+    authorizeSandboxConnection: jest.fn().mockResolvedValue({
+      platform: "sandbox",
+      decision: "approve",
+      accountId: "sandbox_acc_1",
+      scopes: ["sandbox:read", "sandbox:profile"],
+      expiresAt: new Date("2026-12-29T12:00:00.000Z"),
+      callbackUrl: `${SANDBOX_CALLBACK_URI}?state=${VALID_STATE}&code=sbx_code_route_123`,
     }),
     completeOAuthCallback: jest.fn().mockResolvedValue(sampleAccount),
     refreshAccountToken: jest.fn().mockResolvedValue(sampleAccount),
@@ -180,6 +212,15 @@ function createTestApp(routerOptions = {}) {
     )
       ? { callbackRateLimiter: routerOptions.callbackRateLimiter }
       : {}),
+    ...(Object.prototype.hasOwnProperty.call(
+      routerOptions,
+      "sandboxAuthorizeRateLimiter"
+    )
+      ? {
+          sandboxAuthorizeRateLimiter:
+            routerOptions.sandboxAuthorizeRateLimiter,
+        }
+      : {}),
   });
 
   const app = express();
@@ -190,8 +231,8 @@ function createTestApp(routerOptions = {}) {
 }
 
 describe("socialAccountRoutes", () => {
-  describe("role constants", () => {
-    test("matches exact M1 role values for view and admin-only policies", () => {
+  describe("role constants and dependency registries", () => {
+    test("matches exact M1 role values and exposes all 10 controller handlers and 7 validators", () => {
       expect(AUTHORIZED_VIEW_ROLES).toEqual([
         "admin",
         "editor",
@@ -199,10 +240,22 @@ describe("socialAccountRoutes", () => {
         "viewer",
       ]);
       expect(ADMIN_ONLY_ROLES).toEqual(["admin"]);
+      expect(REQUIRED_CONTROLLER_HANDLERS).toContain(
+        "getSandboxAuthorizeContext"
+      );
+      expect(REQUIRED_CONTROLLER_HANDLERS).toContain(
+        "authorizeSandboxConnection"
+      );
+      expect(REQUIRED_CONTROLLER_HANDLERS).toHaveLength(10);
+      expect(REQUIRED_VALIDATORS).toContain(
+        "validateSandboxAuthorizeContextQuery"
+      );
+      expect(REQUIRED_VALIDATORS).toContain("validateSandboxAuthorizeBody");
+      expect(REQUIRED_VALIDATORS).toHaveLength(7);
     });
   });
 
-  describe("1. All 8 required endpoints registered and functional for Admin", () => {
+  describe("1. All 10 required endpoints registered and functional for Admin", () => {
     test("routes every endpoint to its expected handler with correct HTTP status", async () => {
       const { app, service } = createTestApp();
       const adminAuth = { Authorization: "Bearer role:admin" };
@@ -218,6 +271,27 @@ describe("socialAccountRoutes", () => {
         .set(adminAuth);
       expect(listRes.status).toBe(200);
       expect(service.listWorkspaceAccounts).toHaveBeenCalledTimes(1);
+
+      const sandboxCtxRes = await request(app)
+        .get(SANDBOX_AUTHORIZE_GET_PATH)
+        .set(adminAuth);
+      expect(sandboxCtxRes.status).toBe(200);
+      expect(sandboxCtxRes.body.success).toBe(true);
+      expect(service.getSandboxAuthorizeContext).toHaveBeenCalledTimes(1);
+
+      const sandboxAuthRes = await request(app)
+        .post("/api/social-accounts/sandbox/authorize")
+        .set(adminAuth)
+        .send({
+          state: VALID_STATE,
+          redirectUri: SANDBOX_CALLBACK_URI,
+          decision: "approve",
+          accountId: "sandbox_acc_1",
+        });
+      expect(sandboxAuthRes.status).toBe(200);
+      expect(sandboxAuthRes.body.success).toBe(true);
+      expect(JSON.stringify(sandboxAuthRes.body)).not.toContain("sbx_code_");
+      expect(service.authorizeSandboxConnection).toHaveBeenCalledTimes(1);
 
       const getRes = await request(app)
         .get(`/api/social-accounts/${ACCOUNT_ID}`)
@@ -237,7 +311,7 @@ describe("socialAccountRoutes", () => {
         `/api/social-accounts/sandbox/callback?state=${VALID_STATE}&code=sandbox_code_123`
       );
       expect(callbackRes.status).toBe(200);
-      expect(service.completeOAuthCallback).toHaveBeenCalledTimes(1);
+      expect(service.completeOAuthCallback).toHaveBeenCalledTimes(2);
 
       const refreshRes = await request(app)
         .post(`/api/social-accounts/${ACCOUNT_ID}/refresh`)
@@ -263,6 +337,8 @@ describe("socialAccountRoutes", () => {
     const protectedEndpoints = [
       { method: "get", path: "/api/social-accounts" },
       { method: "get", path: "/api/social-accounts/platforms" },
+      { method: "get", path: SANDBOX_AUTHORIZE_GET_PATH },
+      { method: "post", path: "/api/social-accounts/sandbox/authorize" },
       { method: "get", path: `/api/social-accounts/${ACCOUNT_ID}` },
       { method: "post", path: "/api/social-accounts/sandbox/connect" },
       { method: "post", path: `/api/social-accounts/${ACCOUNT_ID}/refresh` },
@@ -281,6 +357,8 @@ describe("socialAccountRoutes", () => {
         expect(authenticate).toHaveBeenCalledTimes(1);
         expect(service.listAvailablePlatforms).not.toHaveBeenCalled();
         expect(service.listWorkspaceAccounts).not.toHaveBeenCalled();
+        expect(service.getSandboxAuthorizeContext).not.toHaveBeenCalled();
+        expect(service.authorizeSandboxConnection).not.toHaveBeenCalled();
         expect(service.getWorkspaceAccount).not.toHaveBeenCalled();
         expect(service.initiateConnection).not.toHaveBeenCalled();
         expect(service.refreshAccountToken).not.toHaveBeenCalled();
@@ -289,8 +367,11 @@ describe("socialAccountRoutes", () => {
       }
     );
 
-    test("runs authenticate BEFORE validation on protected routes", async () => {
-      const { app } = createTestApp();
+    test("runs authenticate BEFORE role authorization, rate limiting, and validation on protected routes", async () => {
+      const spyLimiter = jest.fn((req, res, next) => next());
+      const { app } = createTestApp({
+        sandboxAuthorizeRateLimiter: spyLimiter,
+      });
 
       // Invalid accountId & invalid platform without JWT must return 401, not 400
       const res1 = await request(app).get("/api/social-accounts/not-an-id");
@@ -300,6 +381,26 @@ describe("socialAccountRoutes", () => {
         .post("/api/social-accounts/unsupported/connect")
         .send({ redirectUri: "https://evil.example.com" });
       expect(res2.status).toBe(401);
+
+      // Sandbox authorize GET/POST without JWT must return 401 before limiter & validator
+      const res3 = await request(app).get(
+        "/api/social-accounts/sandbox/authorize?state=bad"
+      );
+      expect(res3.status).toBe(401);
+
+      const res4 = await request(app)
+        .post("/api/social-accounts/sandbox/authorize")
+        .send({ decision: "invalid" });
+      expect(res4.status).toBe(401);
+      expect(spyLimiter).not.toHaveBeenCalled();
+
+      // Non-admin on Sandbox authorize must return 403 before limiter & validator
+      const res5 = await request(app)
+        .post("/api/social-accounts/sandbox/authorize")
+        .set("Authorization", "Bearer role:viewer")
+        .send({ decision: "invalid" });
+      expect(res5.status).toBe(403);
+      expect(spyLimiter).not.toHaveBeenCalled();
     });
   });
 
@@ -356,6 +457,8 @@ describe("socialAccountRoutes", () => {
 
   describe("4 & 5. Role-based authorization policy", () => {
     const adminOnlyEndpoints = [
+      { method: "get", path: SANDBOX_AUTHORIZE_GET_PATH },
+      { method: "post", path: "/api/social-accounts/sandbox/authorize" },
       { method: "post", path: "/api/social-accounts/sandbox/connect" },
       { method: "post", path: `/api/social-accounts/${ACCOUNT_ID}/refresh` },
       { method: "get", path: `/api/social-accounts/${ACCOUNT_ID}/health` },
@@ -379,6 +482,8 @@ describe("socialAccountRoutes", () => {
             success: false,
             message: "Insufficient permissions",
           });
+          expect(service.getSandboxAuthorizeContext).not.toHaveBeenCalled();
+          expect(service.authorizeSandboxConnection).not.toHaveBeenCalled();
           expect(service.initiateConnection).not.toHaveBeenCalled();
           expect(service.refreshAccountToken).not.toHaveBeenCalled();
           expect(service.checkAccountHealth).not.toHaveBeenCalled();
@@ -425,6 +530,8 @@ describe("socialAccountRoutes", () => {
     const protectedEndpoints = [
       { method: "get", path: "/api/social-accounts" },
       { method: "get", path: "/api/social-accounts/platforms" },
+      { method: "get", path: SANDBOX_AUTHORIZE_GET_PATH },
+      { method: "post", path: "/api/social-accounts/sandbox/authorize" },
       { method: "get", path: `/api/social-accounts/${ACCOUNT_ID}` },
       { method: "post", path: "/api/social-accounts/sandbox/connect" },
       { method: "post", path: `/api/social-accounts/${ACCOUNT_ID}/refresh` },
@@ -529,9 +636,26 @@ describe("socialAccountRoutes", () => {
         .set(adminAuth);
       expect(disconnectRes.status).toBe(503);
 
+      const sandboxCtxRes = await request(app)
+        .get(SANDBOX_AUTHORIZE_GET_PATH)
+        .set(adminAuth);
+      expect(sandboxCtxRes.status).toBe(503);
+
+      const sandboxAuthRes = await request(app)
+        .post("/api/social-accounts/sandbox/authorize")
+        .set(adminAuth)
+        .send({
+          state: VALID_STATE,
+          redirectUri: SANDBOX_CALLBACK_URI,
+          decision: "approve",
+        });
+      expect(sandboxAuthRes.status).toBe(503);
+
       expect(service.listWorkspaceAccounts).not.toHaveBeenCalled();
       expect(service.completeOAuthCallback).not.toHaveBeenCalled();
       expect(service.initiateConnection).not.toHaveBeenCalled();
+      expect(service.getSandboxAuthorizeContext).not.toHaveBeenCalled();
+      expect(service.authorizeSandboxConnection).not.toHaveBeenCalled();
     });
 
 
@@ -567,10 +691,11 @@ describe("socialAccountRoutes", () => {
     });
 
 
-    test("fails closed with 503 if rate limiter or controller handler is explicitly null", async () => {
+    test("fails closed with 503 if rate limiter or controller handler is explicitly null or invalid", async () => {
       const { app } = createTestApp({
         connectRateLimiter: null,
         callbackRateLimiter: null,
+        sandboxAuthorizeRateLimiter: null,
       });
 
       const connectRes = await request(app)
@@ -583,11 +708,55 @@ describe("socialAccountRoutes", () => {
       );
       expect(cbRes.status).toBe(503);
 
+      const sandboxGetRes = await request(app)
+        .get(SANDBOX_AUTHORIZE_GET_PATH)
+        .set("Authorization", "Bearer role:admin");
+      expect(sandboxGetRes.status).toBe(503);
+      expect(sandboxGetRes.body).toEqual({
+        success: false,
+        code: "SERVICE_UNAVAILABLE",
+        message: "Rate limiting middleware is not configured",
+      });
+
+      const sandboxPostRes = await request(app)
+        .post("/api/social-accounts/sandbox/authorize")
+        .set("Authorization", "Bearer role:admin")
+        .send({
+          state: VALID_STATE,
+          redirectUri: SANDBOX_CALLBACK_URI,
+          decision: "approve",
+        });
+      expect(sandboxPostRes.status).toBe(503);
+
+      // Invalid non-function sandboxAuthorizeRateLimiter fails closed
+      const { app: appBadLimiter } = createTestApp({
+        sandboxAuthorizeRateLimiter: "not-a-middleware",
+      });
+      const badLimiterRes = await request(appBadLimiter)
+        .get(SANDBOX_AUTHORIZE_GET_PATH)
+        .set("Authorization", "Bearer role:admin");
+      expect(badLimiterRes.status).toBe(503);
+
       const { app: appNoController } = createTestApp({ controller: {} });
       const platformsRes = await request(appNoController)
         .get("/api/social-accounts/platforms")
         .set("Authorization", "Bearer role:admin");
       expect(platformsRes.status).toBe(503);
+
+      const noCtrlSandboxGet = await request(appNoController)
+        .get(SANDBOX_AUTHORIZE_GET_PATH)
+        .set("Authorization", "Bearer role:admin");
+      expect(noCtrlSandboxGet.status).toBe(503);
+
+      const noCtrlSandboxPost = await request(appNoController)
+        .post("/api/social-accounts/sandbox/authorize")
+        .set("Authorization", "Bearer role:admin")
+        .send({
+          state: VALID_STATE,
+          redirectUri: SANDBOX_CALLBACK_URI,
+          decision: "approve",
+        });
+      expect(noCtrlSandboxPost.status).toBe(503);
     });
   });
 
@@ -649,8 +818,44 @@ describe("socialAccountRoutes", () => {
       expect(badCallbackBoth.status).toBe(400);
       expect(badCallbackBoth.body.code).toBe(ERROR_CODES.VALIDATION_ERROR);
 
+      // Invalid Sandbox authorize context query (missing/bad redirectUri or extra key)
+      const badSandboxGet = await request(app)
+        .get(
+          `/api/social-accounts/sandbox/authorize?state=${VALID_STATE}&redirectUri=${encodeURIComponent(`${SANDBOX_CALLBACK_URI}?extra=1`)}`
+        )
+        .set(adminAuth);
+      expect(badSandboxGet.status).toBe(400);
+      expect(badSandboxGet.body.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+
+      // Invalid Sandbox authorize body (forbidden quote in scope, bad decision, sensitive field)
+      const badSandboxPostScope = await request(app)
+        .post("/api/social-accounts/sandbox/authorize")
+        .set(adminAuth)
+        .send({
+          state: VALID_STATE,
+          redirectUri: SANDBOX_CALLBACK_URI,
+          decision: "approve",
+          scopes: ['sandbox:"bad"'],
+        });
+      expect(badSandboxPostScope.status).toBe(400);
+      expect(badSandboxPostScope.body.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+
+      const badSandboxPostField = await request(app)
+        .post("/api/social-accounts/sandbox/authorize")
+        .set(adminAuth)
+        .send({
+          state: VALID_STATE,
+          redirectUri: SANDBOX_CALLBACK_URI,
+          decision: "approve",
+          workspaceId: WORKSPACE_ID,
+        });
+      expect(badSandboxPostField.status).toBe(400);
+      expect(badSandboxPostField.body.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+
       expect(service.listWorkspaceAccounts).not.toHaveBeenCalled();
       expect(service.getWorkspaceAccount).not.toHaveBeenCalled();
+      expect(service.getSandboxAuthorizeContext).not.toHaveBeenCalled();
+      expect(service.authorizeSandboxConnection).not.toHaveBeenCalled();
       expect(service.initiateConnection).not.toHaveBeenCalled();
       expect(service.completeOAuthCallback).not.toHaveBeenCalled();
       expect(service.refreshAccountToken).not.toHaveBeenCalled();
@@ -713,10 +918,52 @@ describe("socialAccountRoutes", () => {
       });
       expect(service.completeOAuthCallback).toHaveBeenCalledTimes(2);
     });
+
+    test("enforces shared sandboxAuthorizeRateLimiter across GET and POST /sandbox/authorize and returns 429 when exceeded", async () => {
+      const { app, service } = createTestApp({
+        sandboxAuthorizeRateLimiter: createSandboxAuthorizeRateLimiter({
+          windowMs: 60 * 1000,
+          limit: 2,
+        }),
+      });
+      const adminAuth = { Authorization: "Bearer role:admin" };
+
+      const r1 = await request(app)
+        .get(SANDBOX_AUTHORIZE_GET_PATH)
+        .set(adminAuth);
+      const r2 = await request(app)
+        .post("/api/social-accounts/sandbox/authorize")
+        .set(adminAuth)
+        .send({
+          state: VALID_STATE,
+          redirectUri: SANDBOX_CALLBACK_URI,
+          decision: "approve",
+        });
+      const r3 = await request(app)
+        .post("/api/social-accounts/sandbox/authorize")
+        .set(adminAuth)
+        .send({
+          state: VALID_STATE,
+          redirectUri: SANDBOX_CALLBACK_URI,
+          decision: "approve",
+        });
+
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      expect(r3.status).toBe(429);
+      expect(r3.body).toEqual({
+        success: false,
+        code: ERROR_CODES.RATE_LIMITED,
+        message:
+          "Too many Sandbox authorization requests. Please try again later.",
+      });
+      expect(service.getSandboxAuthorizeContext).toHaveBeenCalledTimes(1);
+      expect(service.authorizeSandboxConnection).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("11 & 12. Route ordering and validated value propagation to controllers", () => {
-    test("GET /platforms is never treated as GET /:accountId", async () => {
+    test("GET /platforms and GET /sandbox/authorize are never treated as GET /:accountId", async () => {
       const { app, service } = createTestApp();
 
       const res = await request(app)
@@ -725,6 +972,14 @@ describe("socialAccountRoutes", () => {
 
       expect(res.status).toBe(200);
       expect(service.listAvailablePlatforms).toHaveBeenCalledTimes(1);
+      expect(service.getWorkspaceAccount).not.toHaveBeenCalled();
+
+      const sandboxRes = await request(app)
+        .get(SANDBOX_AUTHORIZE_GET_PATH)
+        .set("Authorization", "Bearer role:admin");
+
+      expect(sandboxRes.status).toBe(200);
+      expect(service.getSandboxAuthorizeContext).toHaveBeenCalledTimes(1);
       expect(service.getWorkspaceAccount).not.toHaveBeenCalled();
     });
 
@@ -756,6 +1011,40 @@ describe("socialAccountRoutes", () => {
         platform: "sandbox",
         scopes: ["sandbox:read", "sandbox:profile"],
         usePkce: true,
+      });
+
+      await request(app)
+        .get(
+          `/api/social-accounts/sandbox/authorize?state=${VALID_STATE}&redirectUri=${encodeURIComponent(`  ${SANDBOX_CALLBACK_URI}  `)}`
+        )
+        .set(adminAuth);
+
+      expect(service.getSandboxAuthorizeContext).toHaveBeenCalledWith({
+        userId: ADMIN_USER_ID,
+        workspaceId: WORKSPACE_ID,
+        state: VALID_STATE,
+        redirectUri: SANDBOX_CALLBACK_URI,
+      });
+
+      await request(app)
+        .post("/api/social-accounts/sandbox/authorize")
+        .set(adminAuth)
+        .send({
+          state: VALID_STATE,
+          redirectUri: `  ${SANDBOX_CALLBACK_URI}  `,
+          decision: "  APPROVE  ",
+          accountId: "  sandbox_acc_1  ",
+          scopes: ["sandbox:read", "sandbox:profile"],
+        });
+
+      expect(service.authorizeSandboxConnection).toHaveBeenCalledWith({
+        userId: ADMIN_USER_ID,
+        workspaceId: WORKSPACE_ID,
+        state: VALID_STATE,
+        redirectUri: SANDBOX_CALLBACK_URI,
+        decision: "approve",
+        accountId: "sandbox_acc_1",
+        scopes: ["sandbox:read", "sandbox:profile"],
       });
     });
   });

@@ -42,6 +42,8 @@ function createMockService(overrides = {}) {
     listWorkspaceAccounts: jest.fn(),
     getWorkspaceAccount: jest.fn(),
     initiateConnection: jest.fn(),
+    getSandboxAuthorizeContext: jest.fn(),
+    authorizeSandboxConnection: jest.fn(),
     completeOAuthCallback: jest.fn(),
     refreshAccountToken: jest.fn(),
     checkAccountHealth: jest.fn(),
@@ -73,16 +75,18 @@ function createSafeAccount(overrides = {}) {
 
 describe("socialAccountController", () => {
   describe("factory & API surface", () => {
-    test("exposes all 8 required handlers and never exposes getValidAccessToken", () => {
+    test("exposes all 10 required handlers and never exposes getValidAccessToken", () => {
       const service = createMockService();
       const controller = createSocialAccountController({
         socialAccountService: service,
       });
 
       expect(Object.keys(controller).sort()).toEqual([
+        "authorizeSandboxConnection",
         "checkAccountHealth",
         "disconnectAccount",
         "getAccount",
+        "getSandboxAuthorizeContext",
         "handleOAuthCallback",
         "initiateConnection",
         "listAccounts",
@@ -902,5 +906,755 @@ describe("socialAccountController", () => {
       });
       expect(JSON.stringify(res.body)).not.toContain("secret_token");
     });
+  });
+
+  describe("10. getSandboxAuthorizeContext", () => {
+    const TRUSTED_REDIRECT_URI =
+      "http://localhost:5000/api/social-accounts/sandbox/callback";
+
+    test("calls service with authenticated user/workspace and validated query only, ignoring raw query & client identity", async () => {
+      const expiresAt = new Date("2027-01-01T12:10:00.000Z");
+      const mockContext = {
+        platform: "sandbox",
+        displayName: "Sandbox",
+        isSandbox: true,
+        expiresAt,
+        redirectUri: TRUSTED_REDIRECT_URI,
+        accounts: [
+          {
+            platformAccountId: "sandbox_acc_1",
+            accountName: "OmniPost Sandbox Main",
+            username: "@omnipost_sandbox",
+            accountType: "sandbox",
+            avatarUrl: "https://sandbox.omnipost.local/avatars/sandbox-main.png",
+            profileUrl: "https://sandbox.omnipost.local/accounts/sandbox_acc_1",
+            isMock: true,
+            accessToken: "should_be_stripped_nested",
+          },
+        ],
+        // Simulated sensitive fields that must never be returned
+        stateHash: "b".repeat(64),
+        codeVerifier: "pkce_verifier_secret",
+        encryptedCodeVerifier: "v1:aa:bb:cc",
+        accessToken: "sbx_at_secret",
+        refreshToken: "sbx_rt_secret",
+        consentDecision: null,
+      };
+
+      const service = createMockService({
+        getSandboxAuthorizeContext: jest.fn().mockResolvedValue(mockContext),
+      });
+      const controller = createSocialAccountController({
+        socialAccountService: service,
+      });
+
+      const req = {
+        user: {
+          _id: new mongoose.Types.ObjectId(USER_ID),
+          workspaceId: new mongoose.Types.ObjectId(WORKSPACE_ID),
+          role: "admin",
+        },
+        query: {
+          userId: OTHER_WORKSPACE_ID,
+          workspaceId: OTHER_WORKSPACE_ID,
+          state: "f".repeat(64),
+          redirectUri: "https://evil.example/cb",
+          extra: "ignored",
+        },
+        validated: {
+          query: {
+            state: VALID_STATE,
+            redirectUri: TRUSTED_REDIRECT_URI,
+            userId: OTHER_WORKSPACE_ID,
+            workspaceId: OTHER_WORKSPACE_ID,
+          },
+        },
+      };
+      const res = createMockRes();
+
+      await controller.getSandboxAuthorizeContext(req, res);
+
+      expect(service.getSandboxAuthorizeContext).toHaveBeenCalledTimes(1);
+      expect(service.getSandboxAuthorizeContext).toHaveBeenCalledWith({
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        state: VALID_STATE,
+        redirectUri: TRUSTED_REDIRECT_URI,
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toEqual({
+        success: true,
+        data: {
+          platform: "sandbox",
+          displayName: "Sandbox",
+          isSandbox: true,
+          expiresAt,
+          redirectUri: TRUSTED_REDIRECT_URI,
+          accounts: [
+            {
+              platformAccountId: "sandbox_acc_1",
+              accountName: "OmniPost Sandbox Main",
+              username: "@omnipost_sandbox",
+              accountType: "sandbox",
+              avatarUrl:
+                "https://sandbox.omnipost.local/avatars/sandbox-main.png",
+              profileUrl:
+                "https://sandbox.omnipost.local/accounts/sandbox_acc_1",
+              isMock: true,
+            },
+          ],
+        },
+      });
+
+      const serialized = JSON.stringify(res.body);
+      expect(serialized).not.toContain("stateHash");
+      expect(serialized).not.toContain("pkce_verifier_secret");
+      expect(serialized).not.toContain("encryptedCodeVerifier");
+      expect(serialized).not.toContain("sbx_at_secret");
+      expect(serialized).not.toContain("sbx_rt_secret");
+      expect(serialized).not.toContain("should_be_stripped_nested");
+      expect(serialized).not.toContain("consentDecision");
+    });
+
+    test("rejects missing req.user with 401 and missing/incomplete req.validated.query with 400 without calling service", async () => {
+      const service = createMockService();
+      const controller = createSocialAccountController({
+        socialAccountService: service,
+      });
+
+      const resUnauth = createMockRes();
+      await controller.getSandboxAuthorizeContext(
+        {
+          validated: {
+            query: { state: VALID_STATE, redirectUri: TRUSTED_REDIRECT_URI },
+          },
+        },
+        resUnauth
+      );
+      expect(resUnauth.statusCode).toBe(401);
+
+      // Raw req.query must never be used as fallback
+      const resNoValidated = createMockRes();
+      await controller.getSandboxAuthorizeContext(
+        {
+          user: { _id: USER_ID, workspaceId: WORKSPACE_ID },
+          query: { state: VALID_STATE, redirectUri: TRUSTED_REDIRECT_URI },
+        },
+        resNoValidated
+      );
+      expect(resNoValidated.statusCode).toBe(400);
+      expect(resNoValidated.body.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+
+      const resMissingRedirect = createMockRes();
+      await controller.getSandboxAuthorizeContext(
+        {
+          user: { _id: USER_ID, workspaceId: WORKSPACE_ID },
+          validated: { query: { state: VALID_STATE } },
+        },
+        resMissingRedirect
+      );
+      expect(resMissingRedirect.statusCode).toBe(400);
+
+      expect(service.getSandboxAuthorizeContext).not.toHaveBeenCalled();
+    });
+
+    test("handles IntegrationError and unexpected errors safely without exposing internals", async () => {
+      const integrationErrService = createMockService({
+        getSandboxAuthorizeContext: jest.fn().mockRejectedValue(
+          new IntegrationError({
+            code: ERROR_CODES.INVALID_GRANT,
+            message: "Internal stateHash=secret_hash_leak",
+            platform: "sandbox",
+          })
+        ),
+      });
+      const controller1 = createSocialAccountController({
+        socialAccountService: integrationErrService,
+      });
+
+      const req = {
+        user: { _id: USER_ID, workspaceId: WORKSPACE_ID },
+        validated: {
+          query: { state: VALID_STATE, redirectUri: TRUSTED_REDIRECT_URI },
+        },
+      };
+      const res1 = createMockRes();
+      await controller1.getSandboxAuthorizeContext(req, res1);
+
+      expect(res1.statusCode).toBe(400);
+      expect(res1.body).toEqual({
+        success: false,
+        code: ERROR_CODES.INVALID_GRANT,
+        message: SAFE_ERROR_MESSAGES[ERROR_CODES.INVALID_GRANT],
+        platform: "sandbox",
+        retryable: false,
+      });
+      expect(JSON.stringify(res1.body)).not.toContain("secret_hash_leak");
+
+      const unexpectedService = createMockService({
+        getSandboxAuthorizeContext: jest
+          .fn()
+          .mockRejectedValue(new Error("MongoError: internal_db_secret")),
+      });
+      const controller2 = createSocialAccountController({
+        socialAccountService: unexpectedService,
+      });
+      const res2 = createMockRes();
+      await controller2.getSandboxAuthorizeContext(req, res2);
+
+      expect(res2.statusCode).toBe(500);
+      expect(res2.body).toEqual({
+        success: false,
+        code: "INTERNAL_ERROR",
+        message: "An unexpected error occurred",
+      });
+      expect(JSON.stringify(res2.body)).not.toContain("internal_db_secret");
+    });
+  });
+
+  describe("11. authorizeSandboxConnection", () => {
+    const TRUSTED_REDIRECT_URI =
+      "http://localhost:5000/api/social-accounts/sandbox/callback";
+    const VALID_PKCE_CHALLENGE = "a".repeat(43);
+
+    test("handles approve via server-side callback handoff without exposing raw authorization code, callbackUrl, or tokens in JSON", async () => {
+      const expiresAt = new Date("2027-01-01T12:05:00.000Z");
+      const issuedCode = "sbx_code_issued_secret_123456";
+      const callbackUrl = `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&code=${issuedCode}`;
+      const connectedAccount = createSafeAccount({
+        platformAccountId: "sandbox_acc_2",
+        accountName: "OmniPost Sandbox Brand",
+        username: "@omnipost_sandbox_brand",
+      });
+
+      const service = createMockService({
+        authorizeSandboxConnection: jest.fn().mockResolvedValue({
+          platform: "sandbox",
+          decision: "approve",
+          accountId: "sandbox_acc_2",
+          scopes: ["sandbox:read", "sandbox:profile"],
+          expiresAt,
+          callbackUrl,
+          // Simulated extra sensitive fields that must never be serialized
+          code: "sbx_code_raw_leak",
+          accessToken: "sbx_at_secret",
+          refreshToken: "sbx_rt_secret",
+          codeVerifier: "pkce_verifier_secret",
+          stateHash: "c".repeat(64),
+        }),
+        completeOAuthCallback: jest.fn().mockResolvedValue({
+          ...connectedAccount,
+          accessToken: "nested_at_leak",
+          refreshToken: "nested_rt_leak",
+          encryptedAccessToken: "v1:aa:bb:cc",
+          codeVerifier: "nested_pkce_leak",
+        }),
+      });
+      const controller = createSocialAccountController({
+        socialAccountService: service,
+      });
+
+      const req = {
+        user: {
+          _id: new mongoose.Types.ObjectId(USER_ID),
+          workspaceId: new mongoose.Types.ObjectId(WORKSPACE_ID),
+          role: "admin",
+        },
+        body: {
+          userId: OTHER_WORKSPACE_ID,
+          workspaceId: OTHER_WORKSPACE_ID,
+          platform: "linkedin",
+          decision: "deny",
+        },
+        validated: {
+          body: {
+            state: VALID_STATE,
+            redirectUri: TRUSTED_REDIRECT_URI,
+            decision: "approve",
+            accountId: "sandbox_acc_2",
+            scopes: ["sandbox:read", "sandbox:profile"],
+            codeChallenge: VALID_PKCE_CHALLENGE,
+            codeChallengeMethod: "S256",
+            userId: OTHER_WORKSPACE_ID,
+            workspaceId: OTHER_WORKSPACE_ID,
+            platform: "linkedin",
+          },
+        },
+      };
+      const res = createMockRes();
+
+      await controller.authorizeSandboxConnection(req, res);
+
+      expect(service.authorizeSandboxConnection).toHaveBeenCalledTimes(1);
+      expect(service.authorizeSandboxConnection).toHaveBeenCalledWith({
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        state: VALID_STATE,
+        redirectUri: TRUSTED_REDIRECT_URI,
+        decision: "approve",
+        accountId: "sandbox_acc_2",
+        scopes: ["sandbox:read", "sandbox:profile"],
+        codeChallenge: VALID_PKCE_CHALLENGE,
+        codeChallengeMethod: "S256",
+      });
+
+      // Controller completes callback server-side using trusted callbackUrl params
+      expect(service.completeOAuthCallback).toHaveBeenCalledTimes(1);
+      expect(service.completeOAuthCallback).toHaveBeenCalledWith({
+        platform: "sandbox",
+        state: VALID_STATE,
+        code: issuedCode,
+      });
+
+      expect(res.redirect).not.toHaveBeenCalled();
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toEqual({
+        success: true,
+        message: "Social account connected successfully",
+        data: {
+          platform: "sandbox",
+          decision: "approve",
+          redirectPath: "/social-accounts?oauth=success",
+          account: connectedAccount,
+        },
+      });
+
+      // Verify zero raw authorization code, callbackUrl, state, tokens, or verifier appear in JSON
+      expect(res.body.data).not.toHaveProperty("code");
+      expect(res.body.data).not.toHaveProperty("callbackUrl");
+      expect(res.body.data).not.toHaveProperty("accessToken");
+      expect(res.body.data).not.toHaveProperty("refreshToken");
+      expect(res.body.data).not.toHaveProperty("codeVerifier");
+      expect(res.body.data).not.toHaveProperty("stateHash");
+
+      const serialized = JSON.stringify(res.body);
+      expect(serialized).not.toContain(issuedCode);
+      expect(serialized).not.toContain("sbx_code_");
+      expect(serialized).not.toContain("callbackUrl");
+      expect(serialized).not.toContain(VALID_STATE);
+      expect(serialized).not.toContain("sbx_at_secret");
+      expect(serialized).not.toContain("sbx_rt_secret");
+      expect(serialized).not.toContain("nested_at_leak");
+      expect(serialized).not.toContain("nested_rt_leak");
+      expect(serialized).not.toContain("encryptedAccessToken");
+      expect(serialized).not.toContain("pkce_verifier_secret");
+      expect(serialized).not.toContain("nested_pkce_leak");
+    });
+
+    test("handles deny via server-side callback consumption without exposing callbackUrl, state, or code", async () => {
+      const callbackUrl = `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&error=access_denied`;
+      const service = createMockService({
+        authorizeSandboxConnection: jest.fn().mockResolvedValue({
+          platform: "sandbox",
+          decision: "deny",
+          callbackUrl,
+          stateHash: "d".repeat(64),
+          codeVerifier: "should_not_leak",
+        }),
+        completeOAuthCallback: jest.fn().mockRejectedValue(
+          new IntegrationError({
+            code: ERROR_CODES.PROVIDER_AUTH_FAILED,
+            platform: "sandbox",
+          })
+        ),
+      });
+      const controller = createSocialAccountController({
+        socialAccountService: service,
+      });
+
+      const req = {
+        user: { _id: USER_ID, workspaceId: WORKSPACE_ID, role: "admin" },
+        validated: {
+          body: {
+            state: VALID_STATE,
+            redirectUri: TRUSTED_REDIRECT_URI,
+            decision: "deny",
+          },
+        },
+      };
+      const res = createMockRes();
+
+      await controller.authorizeSandboxConnection(req, res);
+
+      expect(service.authorizeSandboxConnection).toHaveBeenCalledTimes(1);
+      expect(service.authorizeSandboxConnection).toHaveBeenCalledWith({
+        userId: USER_ID,
+        workspaceId: WORKSPACE_ID,
+        state: VALID_STATE,
+        redirectUri: TRUSTED_REDIRECT_URI,
+        decision: "deny",
+      });
+      expect(service.completeOAuthCallback).toHaveBeenCalledTimes(1);
+      expect(service.completeOAuthCallback).toHaveBeenCalledWith({
+        platform: "sandbox",
+        state: VALID_STATE,
+        error: "access_denied",
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toEqual({
+        success: true,
+        message: "Sandbox authorization denied",
+        data: {
+          platform: "sandbox",
+          decision: "deny",
+          errorCode: ERROR_CODES.PROVIDER_AUTH_FAILED,
+          redirectPath: "/social-accounts?oauth=error&code=PROVIDER_AUTH_FAILED",
+        },
+      });
+      const serialized = JSON.stringify(res.body);
+      expect(serialized).not.toContain("callbackUrl");
+      expect(serialized).not.toContain(VALID_STATE);
+      expect(serialized).not.toContain("should_not_leak");
+      expect(serialized).not.toContain("stateHash");
+    });
+
+    test("propagates callback completion errors (e.g. PKCE INVALID_GRANT on approve or expired state on deny) safely without returning 200", async () => {
+      const issuedCode = "sbx_code_pkce_fail_999";
+      const pkceFailService = createMockService({
+        authorizeSandboxConnection: jest.fn().mockResolvedValue({
+          platform: "sandbox",
+          decision: "approve",
+          accountId: "sandbox_acc_1",
+          scopes: ["sandbox:read"],
+          expiresAt: new Date(),
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&code=${issuedCode}`,
+        }),
+        completeOAuthCallback: jest.fn().mockRejectedValue(
+          new IntegrationError({
+            code: ERROR_CODES.INVALID_GRANT,
+            message: `PKCE mismatch for ${issuedCode}`,
+            platform: "sandbox",
+          })
+        ),
+      });
+
+      const controller1 = createSocialAccountController({
+        socialAccountService: pkceFailService,
+      });
+      const res1 = createMockRes();
+      await controller1.authorizeSandboxConnection(
+        {
+          user: { _id: USER_ID, workspaceId: WORKSPACE_ID },
+          validated: {
+            body: {
+              state: VALID_STATE,
+              redirectUri: TRUSTED_REDIRECT_URI,
+              decision: "approve",
+            },
+          },
+        },
+        res1
+      );
+
+      expect(res1.statusCode).toBe(400);
+      expect(res1.body).toEqual({
+        success: false,
+        code: ERROR_CODES.INVALID_GRANT,
+        message: SAFE_ERROR_MESSAGES[ERROR_CODES.INVALID_GRANT],
+        platform: "sandbox",
+        retryable: false,
+      });
+      expect(JSON.stringify(res1.body)).not.toContain(issuedCode);
+
+      // Unexpected error during deny callback consumption must not become 200
+      const denyExpiredService = createMockService({
+        authorizeSandboxConnection: jest.fn().mockResolvedValue({
+          platform: "sandbox",
+          decision: "deny",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&error=access_denied`,
+        }),
+        completeOAuthCallback: jest.fn().mockRejectedValue(
+          new IntegrationError({
+            code: ERROR_CODES.INVALID_GRANT,
+            platform: "sandbox",
+          })
+        ),
+      });
+
+      const controller2 = createSocialAccountController({
+        socialAccountService: denyExpiredService,
+      });
+      const res2 = createMockRes();
+      await controller2.authorizeSandboxConnection(
+        {
+          user: { _id: USER_ID, workspaceId: WORKSPACE_ID },
+          validated: {
+            body: {
+              state: VALID_STATE,
+              redirectUri: TRUSTED_REDIRECT_URI,
+              decision: "deny",
+            },
+          },
+        },
+        res2
+      );
+
+      expect(res2.statusCode).toBe(400);
+      expect(res2.body.code).toBe(ERROR_CODES.INVALID_GRANT);
+    });
+
+    test("rejects missing req.user with 401 and missing/invalid req.validated.body with 400 without calling service", async () => {
+      const service = createMockService();
+      const controller = createSocialAccountController({
+        socialAccountService: service,
+      });
+
+      const resUnauth = createMockRes();
+      await controller.authorizeSandboxConnection(
+        {
+          validated: {
+            body: {
+              state: VALID_STATE,
+              redirectUri: TRUSTED_REDIRECT_URI,
+              decision: "approve",
+            },
+          },
+        },
+        resUnauth
+      );
+      expect(resUnauth.statusCode).toBe(401);
+
+      // Raw req.body must never be used as fallback
+      const resRawOnly = createMockRes();
+      await controller.authorizeSandboxConnection(
+        {
+          user: { _id: USER_ID, workspaceId: WORKSPACE_ID },
+          body: {
+            state: VALID_STATE,
+            redirectUri: TRUSTED_REDIRECT_URI,
+            decision: "approve",
+          },
+        },
+        resRawOnly
+      );
+      expect(resRawOnly.statusCode).toBe(400);
+
+      const resBadDecision = createMockRes();
+      await controller.authorizeSandboxConnection(
+        {
+          user: { _id: USER_ID, workspaceId: WORKSPACE_ID },
+          validated: {
+            body: {
+              state: VALID_STATE,
+              redirectUri: TRUSTED_REDIRECT_URI,
+              decision: "allow",
+            },
+          },
+        },
+        resBadDecision
+      );
+      expect(resBadDecision.statusCode).toBe(400);
+
+      expect(service.authorizeSandboxConnection).not.toHaveBeenCalled();
+      expect(service.completeOAuthCallback).not.toHaveBeenCalled();
+    });
+
+    test("handles IntegrationError (e.g. duplicate approval INVALID_GRANT) and unexpected errors safely without turning failures into 200", async () => {
+      const dupService = createMockService({
+        authorizeSandboxConnection: jest.fn().mockRejectedValue(
+          new IntegrationError({
+            code: ERROR_CODES.INVALID_GRANT,
+            message: "Duplicate consent decision with secret_code_123",
+            platform: "sandbox",
+          })
+        ),
+      });
+      const controller1 = createSocialAccountController({
+        socialAccountService: dupService,
+      });
+
+      const req = {
+        user: { _id: USER_ID, workspaceId: WORKSPACE_ID },
+        validated: {
+          body: {
+            state: VALID_STATE,
+            redirectUri: TRUSTED_REDIRECT_URI,
+            decision: "approve",
+          },
+        },
+      };
+      const res1 = createMockRes();
+      await controller1.authorizeSandboxConnection(req, res1);
+
+      expect(res1.statusCode).toBe(400);
+      expect(res1.body).toEqual({
+        success: false,
+        code: ERROR_CODES.INVALID_GRANT,
+        message: SAFE_ERROR_MESSAGES[ERROR_CODES.INVALID_GRANT],
+        platform: "sandbox",
+        retryable: false,
+      });
+      expect(JSON.stringify(res1.body)).not.toContain("secret_code_123");
+      expect(dupService.completeOAuthCallback).not.toHaveBeenCalled();
+
+      const boomService = createMockService({
+        authorizeSandboxConnection: jest
+          .fn()
+          .mockRejectedValue(new Error("ECONNREFUSED mongodb://secret")),
+      });
+      const controller2 = createSocialAccountController({
+        socialAccountService: boomService,
+      });
+      const res2 = createMockRes();
+      await controller2.authorizeSandboxConnection(req, res2);
+
+      expect(res2.statusCode).toBe(500);
+      expect(res2.body).toEqual({
+        success: false,
+        code: "INTERNAL_ERROR",
+        message: "An unexpected error occurred",
+      });
+      expect(JSON.stringify(res2.body)).not.toContain("mongodb://secret");
+    });
+
+    test.each([
+      {
+        label: "callback origin mismatch",
+        decision: "approve",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "approve",
+          callbackUrl: `https://evil.example/api/social-accounts/sandbox/callback?state=${VALID_STATE}&code=sbx_code_leak_1`,
+        },
+      },
+      {
+        label: "callback pathname mismatch",
+        decision: "approve",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "approve",
+          callbackUrl: `http://localhost:5000/api/social-accounts/facebook/callback?state=${VALID_STATE}&code=sbx_code_leak_2`,
+        },
+      },
+      {
+        label: "duplicate state parameter",
+        decision: "approve",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "approve",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&state=${VALID_STATE}&code=sbx_code_leak_3`,
+        },
+      },
+      {
+        label: "duplicate code parameter",
+        decision: "approve",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "approve",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&code=sbx_code_leak_4a&code=sbx_code_leak_4b`,
+        },
+      },
+      {
+        label: "unexpected non-empty fragment",
+        decision: "approve",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "approve",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&code=sbx_code_leak_5#frag`,
+        },
+      },
+      {
+        label: "unexpected empty trailing fragment",
+        decision: "approve",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "approve",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&code=sbx_code_leak_6#`,
+        },
+      },
+      {
+        label: "approval callback with unexpected error parameter",
+        decision: "approve",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "approve",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&code=sbx_code_leak_7&error=access_denied`,
+        },
+      },
+      {
+        label: "invalid denial error value",
+        decision: "deny",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "deny",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&error=server_error`,
+        },
+      },
+      {
+        label: "duplicate denial error parameter",
+        decision: "deny",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "deny",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&error=access_denied&error=access_denied`,
+        },
+      },
+      {
+        label: "denial callback containing unexpected code parameter",
+        decision: "deny",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "deny",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&error=access_denied&code=sbx_code_leak_8`,
+        },
+      },
+      {
+        label: "service decision mismatch (requested approve, returned deny)",
+        decision: "approve",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "deny",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&error=access_denied`,
+        },
+      },
+      {
+        label: "service decision mismatch (requested deny, returned approve)",
+        decision: "deny",
+        serviceResult: {
+          platform: "sandbox",
+          decision: "approve",
+          callbackUrl: `${TRUSTED_REDIRECT_URI}?state=${VALID_STATE}&code=sbx_code_leak_9`,
+        },
+      },
+    ])(
+      "rejects untrusted or mismatched sandbox callback safely ($label) without invoking completeOAuthCallback or leaking codes",
+      async ({ decision, serviceResult }) => {
+        const service = createMockService({
+          authorizeSandboxConnection: jest
+            .fn()
+            .mockResolvedValue(serviceResult),
+        });
+        const controller = createSocialAccountController({
+          socialAccountService: service,
+        });
+
+        const res = createMockRes();
+        await controller.authorizeSandboxConnection(
+          {
+            user: { _id: USER_ID, workspaceId: WORKSPACE_ID },
+            validated: {
+              body: {
+                state: VALID_STATE,
+                redirectUri: TRUSTED_REDIRECT_URI,
+                decision,
+              },
+            },
+          },
+          res
+        );
+
+        expect(service.completeOAuthCallback).not.toHaveBeenCalled();
+        expect(res.redirect).not.toHaveBeenCalled();
+        expect(res.statusCode).toBe(500);
+        expect(res.body).toEqual({
+          success: false,
+          code: "INTERNAL_ERROR",
+          message: "An unexpected error occurred",
+        });
+        expect(JSON.stringify(res.body)).not.toContain("sbx_code_");
+      }
+    );
   });
 });

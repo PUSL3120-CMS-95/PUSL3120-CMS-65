@@ -13,9 +13,15 @@ const ACCOUNT_STATUSES = SocialAccount.ACCOUNT_STATUSES;
 const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
 const OAUTH_STATE_REGEX = /^[0-9a-f]{64}$/;
 const VISIBLE_ASCII_TOKEN_REGEX = /^[\x21-\x7E]+$/;
+const RFC6749_SCOPE_TOKEN_REGEX = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
+const PKCE_CHALLENGE_REGEX = /^[A-Za-z0-9_-]{43,128}$/;
+const CONTROL_CHAR_REGEX = /[\x00-\x1F\x7F]/;
+
+const SANDBOX_CONSENT_DECISIONS = Object.freeze(["approve", "deny"]);
 
 const MAX_SCOPES_COUNT = 25;
 const MAX_SCOPE_LENGTH = 100;
+const MAX_ACCOUNT_ID_LENGTH = 200;
 const MAX_OAUTH_CODE_LENGTH = 2048;
 const MAX_OAUTH_ERROR_LENGTH = 100;
 
@@ -131,6 +137,135 @@ const connectBodySchema = z.strictObject({
   scopes: scopesArraySchema.optional(),
   usePkce: z.boolean().optional(),
 });
+
+const strictRedirectUriSchema = z
+  .string()
+  .transform((value, ctx) => {
+    if (CONTROL_CHAR_REGEX.test(value)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Invalid redirect URI",
+      });
+      return z.NEVER;
+    }
+
+    const trimmed = value.trim();
+    if (
+      trimmed.length === 0 ||
+      /\s/.test(trimmed) ||
+      trimmed.includes("\\") ||
+      trimmed.includes("?") ||
+      trimmed.includes("#")
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Invalid redirect URI",
+      });
+      return z.NEVER;
+    }
+
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      ctx.addIssue({
+        code: "custom",
+        message: "Invalid redirect URI",
+      });
+      return z.NEVER;
+    }
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      ctx.addIssue({
+        code: "custom",
+        message: "Redirect URI must use http or https",
+      });
+      return z.NEVER;
+    }
+
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Redirect URI must not contain embedded credentials",
+      });
+      return z.NEVER;
+    }
+
+    if (parsed.search.length > 0 || parsed.hash.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Redirect URI must not contain query parameters or fragments",
+      });
+      return z.NEVER;
+    }
+
+    return parsed.toString();
+  });
+
+const sandboxConsentDecisionSchema = z
+  .string()
+  .transform((value) => value.trim().toLowerCase())
+  .pipe(z.enum(SANDBOX_CONSENT_DECISIONS));
+
+const sandboxAccountIdSchema = z
+  .string()
+  .refine((value) => !CONTROL_CHAR_REGEX.test(value), {
+    message: "Invalid sandbox accountId",
+  })
+  .transform((value) => value.trim())
+  .refine(
+    (value) => value.length >= 1 && value.length <= MAX_ACCOUNT_ID_LENGTH,
+    { message: "Invalid sandbox accountId" }
+  );
+
+const sandboxScopeItemSchema = z
+  .string()
+  .refine(
+    (value) =>
+      value.length >= 1 &&
+      value.length <= MAX_SCOPE_LENGTH &&
+      !CONTROL_CHAR_REGEX.test(value) &&
+      RFC6749_SCOPE_TOKEN_REGEX.test(value),
+    { message: "Invalid OAuth scope token" }
+  );
+
+const sandboxScopesArraySchema = z
+  .array(sandboxScopeItemSchema)
+  .min(1)
+  .max(MAX_SCOPES_COUNT)
+  .refine((scopes) => new Set(scopes).size === scopes.length, {
+    message: "Duplicate OAuth scope tokens are not allowed",
+  });
+
+const pkceChallengeSchema = z.string().regex(PKCE_CHALLENGE_REGEX);
+
+const sandboxAuthorizeContextQuerySchema = z.strictObject({
+  state: oauthStateSchema,
+  redirectUri: strictRedirectUriSchema,
+});
+
+const sandboxAuthorizeBodySchema = z
+  .strictObject({
+    state: oauthStateSchema,
+    redirectUri: strictRedirectUriSchema,
+    decision: sandboxConsentDecisionSchema,
+    accountId: sandboxAccountIdSchema.optional(),
+    scopes: sandboxScopesArraySchema.optional(),
+    codeChallenge: pkceChallengeSchema.optional(),
+    codeChallengeMethod: z.literal("S256").optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      data.codeChallengeMethod !== undefined &&
+      data.codeChallenge === undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["codeChallenge"],
+        message: "codeChallenge is required when codeChallengeMethod is set",
+      });
+    }
+  });
 
 const rawOAuthCallbackQuerySchema = z
   .object({
@@ -301,13 +436,31 @@ const validateOAuthCallbackQuery = createValidationMiddleware(
   }
 );
 
+const validateSandboxAuthorizeContextQuery = createValidationMiddleware(
+  sandboxAuthorizeContextQuerySchema,
+  {
+    source: "query",
+  }
+);
+
+const validateSandboxAuthorizeBody = createValidationMiddleware(
+  sandboxAuthorizeBodySchema,
+  {
+    source: "body",
+  }
+);
+
 module.exports = {
   SUPPORTED_PLATFORMS,
   ACCOUNT_STATUSES,
+  SANDBOX_CONSENT_DECISIONS,
   OBJECT_ID_REGEX,
   OAUTH_STATE_REGEX,
+  RFC6749_SCOPE_TOKEN_REGEX,
+  PKCE_CHALLENGE_REGEX,
   MAX_SCOPES_COUNT,
   MAX_SCOPE_LENGTH,
+  MAX_ACCOUNT_ID_LENGTH,
   MAX_OAUTH_CODE_LENGTH,
   MAX_OAUTH_ERROR_LENGTH,
   FORBIDDEN_CALLBACK_PARAMS,
@@ -319,10 +472,15 @@ module.exports = {
   listAccountsQuerySchema,
   connectBodySchema,
   oauthCallbackQuerySchema,
+  strictRedirectUriSchema,
+  sandboxAuthorizeContextQuerySchema,
+  sandboxAuthorizeBodySchema,
   createValidationMiddleware,
   validatePlatformParam,
   validateAccountIdParam,
   validateListAccountsQuery,
   validateConnectBody,
   validateOAuthCallbackQuery,
+  validateSandboxAuthorizeContextQuery,
+  validateSandboxAuthorizeBody,
 };

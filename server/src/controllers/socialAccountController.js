@@ -16,7 +16,120 @@ const SENSITIVE_RESPONSE_KEYS = new Set([
   "encryptedCodeVerifier",
   "clientSecret",
   "client_secret",
+  "stateHash",
+  "state_hash",
+  "consentDecision",
+  "authorizationCode",
+  "authorization_code",
+  "callbackUrl",
+  "callback_url",
 ]);
+
+const SANDBOX_SUCCESS_REDIRECT_PATH = "/social-accounts?oauth=success";
+const SANDBOX_DENIED_REDIRECT_PATH =
+  "/social-accounts?oauth=error&code=PROVIDER_AUTH_FAILED";
+
+function parseTrustedSandboxCallback(
+  callbackUrl,
+  expectedState,
+  expectedRedirectUri,
+  expectedDecision,
+  actualDecision
+) {
+  if (
+    (expectedDecision !== "approve" && expectedDecision !== "deny") ||
+    actualDecision !== expectedDecision
+  ) {
+    throw new Error("Sandbox authorization decision mismatch");
+  }
+
+  if (
+    typeof callbackUrl !== "string" ||
+    callbackUrl.trim().length === 0 ||
+    typeof expectedRedirectUri !== "string" ||
+    expectedRedirectUri.trim().length === 0
+  ) {
+    throw new Error("Missing trusted sandbox callback URL");
+  }
+
+  if (callbackUrl.includes("#") || expectedRedirectUri.includes("#")) {
+    throw new Error("Sandbox callback URL must not contain fragments");
+  }
+
+  const parsedCallback = new URL(callbackUrl);
+  const parsedExpected = new URL(expectedRedirectUri);
+
+  if (
+    (parsedCallback.protocol !== "http:" &&
+      parsedCallback.protocol !== "https:") ||
+    (parsedExpected.protocol !== "http:" &&
+      parsedExpected.protocol !== "https:") ||
+    parsedCallback.username.length > 0 ||
+    parsedCallback.password.length > 0 ||
+    parsedExpected.username.length > 0 ||
+    parsedExpected.password.length > 0 ||
+    parsedCallback.hash.length > 0 ||
+    parsedExpected.hash.length > 0 ||
+    parsedExpected.search.length > 0
+  ) {
+    throw new Error("Invalid trusted sandbox callback URL");
+  }
+
+  if (
+    parsedCallback.origin !== parsedExpected.origin ||
+    parsedCallback.pathname !== parsedExpected.pathname
+  ) {
+    throw new Error("Sandbox callback destination mismatch");
+  }
+
+  const stateValues = parsedCallback.searchParams.getAll("state");
+  const codeValues = parsedCallback.searchParams.getAll("code");
+  const errorValues = parsedCallback.searchParams.getAll("error");
+
+  if (
+    stateValues.length !== 1 ||
+    stateValues[0].length === 0 ||
+    stateValues[0] !== expectedState
+  ) {
+    throw new Error("Sandbox callback state mismatch");
+  }
+
+  if (expectedDecision === "approve") {
+    const allowedKeys = new Set(["state", "code"]);
+    for (const key of parsedCallback.searchParams.keys()) {
+      if (!allowedKeys.has(key)) {
+        throw new Error("Unexpected sandbox approval callback parameter");
+      }
+    }
+
+    if (
+      codeValues.length !== 1 ||
+      codeValues[0].length === 0 ||
+      errorValues.length !== 0
+    ) {
+      throw new Error("Invalid sandbox approval callback parameters");
+    }
+
+    return { state: stateValues[0], code: codeValues[0] };
+  }
+
+  const allowedKeys = new Set(["state", "error"]);
+  for (const key of parsedCallback.searchParams.keys()) {
+    if (!allowedKeys.has(key)) {
+      throw new Error("Unexpected sandbox denial callback parameter");
+    }
+  }
+
+  if (
+    errorValues.length !== 1 ||
+    errorValues[0] !== "access_denied" ||
+    codeValues.length !== 0
+  ) {
+    throw new Error("Invalid sandbox denial callback parameters");
+  }
+
+  return { state: stateValues[0], error: "access_denied" };
+}
 
 function isPlainObject(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -262,6 +375,141 @@ function createSocialAccountController({
     }
   }
 
+  async function getSandboxAuthorizeContext(req, res) {
+    const auth = extractAuthContext(req);
+    if (!auth) {
+      return sendUnauthenticated(res);
+    }
+
+    const query = getValidatedSection(req, "query");
+    if (
+      !query ||
+      typeof query.state !== "string" ||
+      query.state.length === 0 ||
+      typeof query.redirectUri !== "string" ||
+      query.redirectUri.length === 0
+    ) {
+      return sendValidationError(res);
+    }
+
+    try {
+      const context = await socialAccountService.getSandboxAuthorizeContext({
+        userId: auth.userId,
+        workspaceId: auth.workspaceId,
+        state: query.state,
+        redirectUri: query.redirectUri,
+      });
+
+      return res.status(200).json({
+        success: true,
+        data: stripSensitiveFields({
+          platform: context.platform,
+          displayName: context.displayName,
+          isSandbox: Boolean(context.isSandbox),
+          expiresAt: context.expiresAt,
+          redirectUri: context.redirectUri,
+          accounts: Array.isArray(context.accounts) ? context.accounts : [],
+        }),
+      });
+    } catch (error) {
+      return handleControllerError(res, error);
+    }
+  }
+
+  async function authorizeSandboxConnection(req, res) {
+    const auth = extractAuthContext(req);
+    if (!auth) {
+      return sendUnauthenticated(res);
+    }
+
+    const body = getValidatedSection(req, "body");
+    if (
+      !body ||
+      typeof body.state !== "string" ||
+      body.state.length === 0 ||
+      typeof body.redirectUri !== "string" ||
+      body.redirectUri.length === 0 ||
+      (body.decision !== "approve" && body.decision !== "deny")
+    ) {
+      return sendValidationError(res);
+    }
+
+    try {
+      const result = await socialAccountService.authorizeSandboxConnection({
+        userId: auth.userId,
+        workspaceId: auth.workspaceId,
+        state: body.state,
+        redirectUri: body.redirectUri,
+        decision: body.decision,
+        ...(body.accountId !== undefined ? { accountId: body.accountId } : {}),
+        ...(body.scopes !== undefined ? { scopes: body.scopes } : {}),
+        ...(body.codeChallenge !== undefined
+          ? { codeChallenge: body.codeChallenge }
+          : {}),
+        ...(body.codeChallengeMethod !== undefined
+          ? { codeChallengeMethod: body.codeChallengeMethod }
+          : {}),
+      });
+
+      const callbackParams = parseTrustedSandboxCallback(
+        result?.callbackUrl,
+        body.state,
+        body.redirectUri,
+        body.decision,
+        result?.decision
+      );
+
+      if (result.decision === "approve") {
+        const account = await socialAccountService.completeOAuthCallback({
+          platform: "sandbox",
+          state: callbackParams.state,
+          code: callbackParams.code,
+        });
+
+        return res.status(200).json({
+          success: true,
+          message: "Social account connected successfully",
+          data: stripSensitiveFields({
+            platform: "sandbox",
+            decision: "approve",
+            redirectPath: SANDBOX_SUCCESS_REDIRECT_PATH,
+            account,
+          }),
+        });
+      }
+
+      // Deny decision: delegate to completeOAuthCallback so OAuthState is
+      // atomically consumed server-side without ever exposing state/code/callbackUrl.
+      try {
+        await socialAccountService.completeOAuthCallback({
+          platform: "sandbox",
+          state: callbackParams.state,
+          error: callbackParams.error,
+        });
+      } catch (denyError) {
+        if (
+          !(denyError instanceof IntegrationError) ||
+          denyError.code !== ERROR_CODES.PROVIDER_AUTH_FAILED
+        ) {
+          throw denyError;
+        }
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Sandbox authorization denied",
+        data: stripSensitiveFields({
+          platform: "sandbox",
+          decision: "deny",
+          errorCode: ERROR_CODES.PROVIDER_AUTH_FAILED,
+          redirectPath: SANDBOX_DENIED_REDIRECT_PATH,
+        }),
+      });
+    } catch (error) {
+      return handleControllerError(res, error);
+    }
+  }
+
   async function handleOAuthCallback(req, res) {
     const params = getValidatedSection(req, "params");
     const query = getValidatedSection(req, "query");
@@ -405,6 +653,8 @@ function createSocialAccountController({
     listAccounts,
     getAccount,
     initiateConnection,
+    getSandboxAuthorizeContext,
+    authorizeSandboxConnection,
     handleOAuthCallback,
     refreshAccountToken,
     checkAccountHealth,
