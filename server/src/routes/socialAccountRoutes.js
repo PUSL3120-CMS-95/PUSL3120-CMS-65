@@ -18,6 +18,8 @@ const REQUIRED_CONTROLLER_HANDLERS = Object.freeze([
   "listAccounts",
   "getAccount",
   "initiateConnection",
+  "getSandboxAuthorizeContext",
+  "authorizeSandboxConnection",
   "handleOAuthCallback",
   "refreshAccountToken",
   "checkAccountHealth",
@@ -30,6 +32,8 @@ const REQUIRED_VALIDATORS = Object.freeze([
   "validateListAccountsQuery",
   "validateConnectBody",
   "validateOAuthCallbackQuery",
+  "validateSandboxAuthorizeContextQuery",
+  "validateSandboxAuthorizeBody",
 ]);
 
 function tryLoadOptionalM1Middleware(modulePath, exportName) {
@@ -89,6 +93,24 @@ function createCallbackRateLimiter({
       success: false,
       code: ERROR_CODES.RATE_LIMITED,
       message: "Too many OAuth callback requests. Please try again later.",
+    },
+  });
+}
+
+function createSandboxAuthorizeRateLimiter({
+  windowMs = 15 * 60 * 1000,
+  limit = 60,
+} = {}) {
+  return rateLimit({
+    windowMs,
+    limit,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: {
+      success: false,
+      code: ERROR_CODES.RATE_LIMITED,
+      message:
+        "Too many Sandbox authorization requests. Please try again later.",
     },
   });
 }
@@ -209,6 +231,10 @@ function createSocialAccountRouter(options = {}) {
     options.callbackRateLimiter,
     createCallbackRateLimiter
   );
+  const sandboxAuthorizeLimiter = resolveRateLimiter(
+    options.sandboxAuthorizeRateLimiter,
+    createSandboxAuthorizeRateLimiter
+  );
 
   const validatePlatformParam = resolveValidator(
     validators,
@@ -230,6 +256,14 @@ function createSocialAccountRouter(options = {}) {
     validators,
     "validateOAuthCallbackQuery"
   );
+  const validateSandboxAuthorizeContextQuery = resolveValidator(
+    validators,
+    "validateSandboxAuthorizeContextQuery"
+  );
+  const validateSandboxAuthorizeBody = resolveValidator(
+    validators,
+    "validateSandboxAuthorizeBody"
+  );
 
   const listAvailablePlatforms = resolveControllerHandler(
     controller,
@@ -240,6 +274,14 @@ function createSocialAccountRouter(options = {}) {
   const initiateConnection = resolveControllerHandler(
     controller,
     "initiateConnection"
+  );
+  const getSandboxAuthorizeContext = resolveControllerHandler(
+    controller,
+    "getSandboxAuthorizeContext"
+  );
+  const authorizeSandboxConnection = resolveControllerHandler(
+    controller,
+    "authorizeSandboxConnection"
   );
   const handleOAuthCallback = resolveControllerHandler(
     controller,
@@ -269,6 +311,25 @@ function createSocialAccountRouter(options = {}) {
     viewRoleGuard,
     validateListAccountsQuery,
     listAccounts
+  );
+
+  // 1b. Static Sandbox browser OAuth consent routes (Admin only, before parameterized routes)
+  router.get(
+    "/sandbox/authorize",
+    authGuard,
+    adminRoleGuard,
+    sandboxAuthorizeLimiter,
+    validateSandboxAuthorizeContextQuery,
+    getSandboxAuthorizeContext
+  );
+
+  router.post(
+    "/sandbox/authorize",
+    authGuard,
+    adminRoleGuard,
+    sandboxAuthorizeLimiter,
+    validateSandboxAuthorizeBody,
+    authorizeSandboxConnection
   );
 
   // 2. OAuth callback (no JWT middleware; authenticated via atomic OAuthState)
@@ -337,6 +398,7 @@ module.exports = {
   REQUIRED_VALIDATORS,
   createConnectRateLimiter,
   createCallbackRateLimiter,
+  createSandboxAuthorizeRateLimiter,
   createSocialAccountRouter,
   defaultSocialAccountRouter,
 };

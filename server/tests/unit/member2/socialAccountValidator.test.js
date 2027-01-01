@@ -11,8 +11,10 @@ const {
 } = require("../../../src/services/platforms/integrationError");
 const {
   ACCOUNT_STATUSES,
+  SANDBOX_CONSENT_DECISIONS,
   MAX_SCOPES_COUNT,
   MAX_SCOPE_LENGTH,
+  MAX_ACCOUNT_ID_LENGTH,
   MAX_OAUTH_CODE_LENGTH,
   MAX_OAUTH_ERROR_LENGTH,
   platformParamSchema,
@@ -20,12 +22,16 @@ const {
   listAccountsQuerySchema,
   connectBodySchema,
   oauthCallbackQuerySchema,
+  sandboxAuthorizeContextQuerySchema,
+  sandboxAuthorizeBodySchema,
   createValidationMiddleware,
   validatePlatformParam,
   validateAccountIdParam,
   validateListAccountsQuery,
   validateConnectBody,
   validateOAuthCallbackQuery,
+  validateSandboxAuthorizeContextQuery,
+  validateSandboxAuthorizeBody,
 } = require("../../../src/validators/socialAccountValidator");
 
 const VALID_OBJECT_ID = "507f1f77bcf86cd799439011";
@@ -707,6 +713,402 @@ describe("socialAccountValidator", () => {
         platform: null,
         retryable: false,
       });
+    });
+  });
+
+  describe("F. Sandbox Authorization Context Query (GET /sandbox/authorize/context)", () => {
+    const VALID_REDIRECT_URI =
+      "http://localhost:5000/api/social-accounts/sandbox/callback";
+
+    test("accepts valid 64-hex state and strict http/https redirectUri", () => {
+      const httpResult = sandboxAuthorizeContextQuerySchema.safeParse({
+        state: VALID_STATE,
+        redirectUri: `  ${VALID_REDIRECT_URI}  `,
+      });
+      expect(httpResult.success).toBe(true);
+      expect(httpResult.data).toEqual({
+        state: VALID_STATE,
+        redirectUri: VALID_REDIRECT_URI,
+      });
+
+      const httpsResult = sandboxAuthorizeContextQuerySchema.safeParse({
+        state: VALID_STATE,
+        redirectUri: "https://api.omnipost.app/api/social-accounts/sandbox/callback",
+      });
+      expect(httpsResult.success).toBe(true);
+      expect(httpsResult.data).toEqual({
+        state: VALID_STATE,
+        redirectUri: "https://api.omnipost.app/api/social-accounts/sandbox/callback",
+      });
+    });
+
+    test.each([
+      { redirectUri: VALID_REDIRECT_URI }, // missing state
+      { state: VALID_STATE }, // missing redirectUri
+      { state: "", redirectUri: VALID_REDIRECT_URI },
+      { state: "a".repeat(63), redirectUri: VALID_REDIRECT_URI },
+      { state: "a".repeat(65), redirectUri: VALID_REDIRECT_URI },
+      { state: "A".repeat(64), redirectUri: VALID_REDIRECT_URI },
+      { state: "g".repeat(64), redirectUri: VALID_REDIRECT_URI },
+      { state: [VALID_STATE], redirectUri: VALID_REDIRECT_URI },
+      { state: VALID_STATE, redirectUri: "" },
+      { state: VALID_STATE, redirectUri: "   " },
+      { state: VALID_STATE, redirectUri: "not-a-url" },
+      { state: VALID_STATE, redirectUri: "javascript:alert(1)" },
+      { state: VALID_STATE, redirectUri: "ftp://localhost/callback" },
+      { state: VALID_STATE, redirectUri: "https://user:pass@localhost/callback" },
+      { state: VALID_STATE, redirectUri: "https://user@localhost/callback" },
+      {
+        state: VALID_STATE,
+        redirectUri: `${VALID_REDIRECT_URI}?`,
+      },
+      {
+        state: VALID_STATE,
+        redirectUri: `${VALID_REDIRECT_URI}?extra=1`,
+      },
+      {
+        state: VALID_STATE,
+        redirectUri: `${VALID_REDIRECT_URI}#`,
+      },
+      {
+        state: VALID_STATE,
+        redirectUri: `${VALID_REDIRECT_URI}#fragment`,
+      },
+      {
+        state: VALID_STATE,
+        redirectUri: "http://localhost:5000\\api\\social-accounts\\sandbox\\callback",
+      },
+      {
+        state: VALID_STATE,
+        redirectUri: `${VALID_REDIRECT_URI}\\extra`,
+      },
+      {
+        state: VALID_STATE,
+        redirectUri: "http://localhost:5000/api/social accounts/sandbox/callback",
+      },
+      {
+        state: VALID_STATE,
+        redirectUri: `${VALID_REDIRECT_URI}\n`,
+      },
+      {
+        state: VALID_STATE,
+        redirectUri: `${VALID_REDIRECT_URI}\tbad`,
+      },
+      { state: VALID_STATE, redirectUri: [VALID_REDIRECT_URI] },
+    ])("rejects malformed context query payload: %p", (payload) => {
+      const result = sandboxAuthorizeContextQuerySchema.safeParse(payload);
+      expect(result.success).toBe(false);
+    });
+
+    test.each([
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, extra: "nope" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, userId: VALID_OBJECT_ID },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, workspaceId: VALID_OBJECT_ID },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, accessToken: "secret" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, codeVerifier: "secret" },
+    ])("rejects unknown and sensitive fields in context query: %p", (payload) => {
+      const result = sandboxAuthorizeContextQuerySchema.safeParse(payload);
+      expect(result.success).toBe(false);
+    });
+
+    test("middleware attaches validated query to req.validated.query without mutating Express 5 read-only req.query and blocks prototype pollution", async () => {
+      // Prototype-pollution keys rejected cleanly
+      const protoPayload = JSON.parse(
+        `{"state":"${VALID_STATE}","redirectUri":"${VALID_REDIRECT_URI}","__proto__":{"polluted":true}}`
+      );
+      const resProto = createMockRes();
+      const nextProto = jest.fn();
+      validateSandboxAuthorizeContextQuery(
+        { query: protoPayload },
+        resProto,
+        nextProto
+      );
+      expect(nextProto).not.toHaveBeenCalled();
+      expect(resProto.statusCode).toBe(400);
+      expect(resProto.body.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+      expect(({}).polluted).toBeUndefined();
+
+      const ctorRes = createMockRes();
+      const ctorNext = jest.fn();
+      validateSandboxAuthorizeContextQuery(
+        {
+          query: {
+            state: VALID_STATE,
+            redirectUri: VALID_REDIRECT_URI,
+            constructor: {},
+          },
+        },
+        ctorRes,
+        ctorNext
+      );
+      expect(ctorNext).not.toHaveBeenCalled();
+      expect(ctorRes.statusCode).toBe(400);
+
+      // Express 5 integration with getter-only req.query
+      const app = express();
+      app.get(
+        "/test/sandbox/authorize/context",
+        validateSandboxAuthorizeContextQuery,
+        (req, res) => {
+          return res.status(200).json({
+            success: true,
+            query: req.validated.query,
+          });
+        }
+      );
+
+      const okRes = await request(app).get(
+        `/test/sandbox/authorize/context?state=${VALID_STATE}&redirectUri=${encodeURIComponent(VALID_REDIRECT_URI)}`
+      );
+      expect(okRes.status).toBe(200);
+      expect(okRes.body).toEqual({
+        success: true,
+        query: {
+          state: VALID_STATE,
+          redirectUri: VALID_REDIRECT_URI,
+        },
+      });
+
+      // Duplicate query param (HTTP parameter pollution) rejected
+      const hppRes = await request(app).get(
+        `/test/sandbox/authorize/context?state=${VALID_STATE}&state=${VALID_STATE}&redirectUri=${encodeURIComponent(VALID_REDIRECT_URI)}`
+      );
+      expect(hppRes.status).toBe(400);
+      expect(hppRes.body.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+    });
+  });
+
+  describe("G. Sandbox Authorization Decision Body (POST /sandbox/authorize)", () => {
+    const VALID_REDIRECT_URI =
+      "http://localhost:5000/api/social-accounts/sandbox/callback";
+    const VALID_PKCE_CHALLENGE = crypto
+      .createHash("sha256")
+      .update("valid_pkce_verifier_value_for_testing_1234567890", "utf8")
+      .digest("base64url");
+
+    test("accepts valid approve and deny bodies, normalizing decision and accountId while preserving valid scope arrays unchanged", () => {
+      expect(SANDBOX_CONSENT_DECISIONS).toEqual(["approve", "deny"]);
+
+      const approveResult = sandboxAuthorizeBodySchema.safeParse({
+        state: VALID_STATE,
+        redirectUri: VALID_REDIRECT_URI,
+        decision: "  APPROVE  ",
+        accountId: "  sandbox_acc_2  ",
+        scopes: ["sandbox:read", "sandbox:profile"],
+        codeChallenge: VALID_PKCE_CHALLENGE,
+        codeChallengeMethod: "S256",
+      });
+      expect(approveResult.success).toBe(true);
+      expect(approveResult.data).toEqual({
+        state: VALID_STATE,
+        redirectUri: VALID_REDIRECT_URI,
+        decision: "approve",
+        accountId: "sandbox_acc_2",
+        scopes: ["sandbox:read", "sandbox:profile"],
+        codeChallenge: VALID_PKCE_CHALLENGE,
+        codeChallengeMethod: "S256",
+      });
+
+      // Minimal deny body
+      const denyResult = sandboxAuthorizeBodySchema.safeParse({
+        state: VALID_STATE,
+        redirectUri: VALID_REDIRECT_URI,
+        decision: "DENY",
+      });
+      expect(denyResult.success).toBe(true);
+      expect(denyResult.data).toEqual({
+        state: VALID_STATE,
+        redirectUri: VALID_REDIRECT_URI,
+        decision: "deny",
+      });
+
+      // PKCE codeChallenge without explicit codeChallengeMethod is valid
+      const pkceChallengeOnly = sandboxAuthorizeBodySchema.safeParse({
+        state: VALID_STATE,
+        redirectUri: VALID_REDIRECT_URI,
+        decision: "approve",
+        codeChallenge: VALID_PKCE_CHALLENGE,
+      });
+      expect(pkceChallengeOnly.success).toBe(true);
+      expect(pkceChallengeOnly.data.codeChallenge).toBe(VALID_PKCE_CHALLENGE);
+      expect(pkceChallengeOnly.data.codeChallengeMethod).toBeUndefined();
+    });
+
+    test.each([
+      // Missing required fields
+      {},
+      { redirectUri: VALID_REDIRECT_URI, decision: "approve" },
+      { state: VALID_STATE, decision: "approve" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI },
+      // Malformed state
+      { state: "short", redirectUri: VALID_REDIRECT_URI, decision: "approve" },
+      { state: "A".repeat(64), redirectUri: VALID_REDIRECT_URI, decision: "approve" },
+      // Invalid redirectUri (scheme, credentials, query, hash, backslash, whitespace)
+      { state: VALID_STATE, redirectUri: "javascript:alert(1)", decision: "approve" },
+      { state: VALID_STATE, redirectUri: "https://user:secret@localhost/cb", decision: "approve" },
+      { state: VALID_STATE, redirectUri: `${VALID_REDIRECT_URI}?`, decision: "approve" },
+      { state: VALID_STATE, redirectUri: `${VALID_REDIRECT_URI}?a=1`, decision: "approve" },
+      { state: VALID_STATE, redirectUri: `${VALID_REDIRECT_URI}#`, decision: "approve" },
+      { state: VALID_STATE, redirectUri: `${VALID_REDIRECT_URI}#frag`, decision: "approve" },
+      { state: VALID_STATE, redirectUri: "http://localhost:5000\\api\\social-accounts\\sandbox\\callback", decision: "approve" },
+      { state: VALID_STATE, redirectUri: "http://localhost:5000/api/social accounts/sandbox/callback", decision: "approve" },
+      // Invalid decision
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "allow" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "grant" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: true },
+      // Invalid accountId
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "approve", accountId: "" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "approve", accountId: "   " },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "approve", accountId: "a".repeat(MAX_ACCOUNT_ID_LENGTH + 1) },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "approve", accountId: "acc\nid" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "approve", accountId: 123 },
+      // Invalid PKCE combinations
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "approve", codeChallengeMethod: "S256" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "approve", codeChallenge: VALID_PKCE_CHALLENGE, codeChallengeMethod: "plain" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "approve", codeChallenge: "too_short", codeChallengeMethod: "S256" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "approve", codeChallenge: "a".repeat(129), codeChallengeMethod: "S256" },
+      { state: VALID_STATE, redirectUri: VALID_REDIRECT_URI, decision: "approve", codeChallenge: `${"a".repeat(42)}+`, codeChallengeMethod: "S256" },
+    ])("rejects invalid decision body: %p", (payload) => {
+      const result = sandboxAuthorizeBodySchema.safeParse(payload);
+      expect(result.success).toBe(false);
+    });
+
+    test.each([
+      [],
+      null,
+      "sandbox:read",
+      [""],
+      ["   "],
+      ["sandbox:read", ""],
+      ["sandbox:read", 123],
+      ["sandbox:read", null],
+      ["sandbox read"],
+      [" sandbox:read"],
+      ["sandbox:read "],
+      [" sandbox:read "],
+      ["sandbox:read", "sandbox:read"],
+      ["sandbox:read", "sandbox:profile", "sandbox:read"],
+      ["sandbox:read\nprofile"],
+      ['sandbox:"read"'],
+      ["sandbox:read\\profile"],
+      ['"quoted"'],
+      ["back\\slash"],
+      Array.from({ length: MAX_SCOPES_COUNT + 1 }, (_, i) => `scope:${i}`),
+      ["a".repeat(MAX_SCOPE_LENGTH + 1)],
+    ])(
+      "rejects invalid scopes (including RFC 6749 forbidden quotes and backslashes): %p",
+      (badScopes) => {
+        const result = sandboxAuthorizeBodySchema.safeParse({
+          state: VALID_STATE,
+          redirectUri: VALID_REDIRECT_URI,
+          decision: "approve",
+          scopes: badScopes,
+        });
+        expect(result.success).toBe(false);
+      }
+    );
+
+    test.each([
+      { userId: VALID_OBJECT_ID },
+      { workspaceId: VALID_OBJECT_ID },
+      { accessToken: "sbx_at_secret" },
+      { refreshToken: "sbx_rt_secret" },
+      { codeVerifier: "pkce_secret_verifier" },
+      { platform: "linkedin" },
+      { unknownField: "value" },
+    ])(
+      "rejects unknown and server-owned sensitive fields in decision body: %p",
+      (extraFields) => {
+        const result = sandboxAuthorizeBodySchema.safeParse({
+          state: VALID_STATE,
+          redirectUri: VALID_REDIRECT_URI,
+          decision: "approve",
+          ...extraFields,
+        });
+        expect(result.success).toBe(false);
+      }
+    );
+
+    test("middleware attaches validated body, blocks prototype pollution, and rejects missing body with safe VALIDATION_ERROR", async () => {
+      // Prototype pollution via JSON.parse __proto__
+      const protoBody = JSON.parse(
+        `{"state":"${VALID_STATE}","redirectUri":"${VALID_REDIRECT_URI}","decision":"approve","__proto__":{"isAdmin":true}}`
+      );
+      const resProto = createMockRes();
+      const nextProto = jest.fn();
+      validateSandboxAuthorizeBody({ body: protoBody }, resProto, nextProto);
+      expect(nextProto).not.toHaveBeenCalled();
+      expect(resProto.statusCode).toBe(400);
+      expect(resProto.body).toEqual({
+        success: false,
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: SAFE_ERROR_MESSAGES[ERROR_CODES.VALIDATION_ERROR],
+        platform: null,
+        retryable: false,
+      });
+      expect(({}).isAdmin).toBeUndefined();
+
+      // Missing body rejected cleanly
+      const resEmpty = createMockRes();
+      const nextEmpty = jest.fn();
+      validateSandboxAuthorizeBody({}, resEmpty, nextEmpty);
+      expect(nextEmpty).not.toHaveBeenCalled();
+      expect(resEmpty.statusCode).toBe(400);
+      expect(resEmpty.body.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+
+      // Express 5 POST route integration
+      const app = express();
+      app.use(express.json());
+      app.post(
+        "/test/sandbox/authorize",
+        validateSandboxAuthorizeBody,
+        (req, res) => {
+          return res.status(200).json({
+            success: true,
+            body: req.validated.body,
+          });
+        }
+      );
+
+      const okRes = await request(app)
+        .post("/test/sandbox/authorize")
+        .send({
+          state: VALID_STATE,
+          redirectUri: VALID_REDIRECT_URI,
+          decision: "approve",
+          accountId: "sandbox_acc_1",
+          scopes: ["sandbox:read", "sandbox:profile"],
+          codeChallenge: VALID_PKCE_CHALLENGE,
+          codeChallengeMethod: "S256",
+        });
+
+      expect(okRes.status).toBe(200);
+      expect(okRes.body).toEqual({
+        success: true,
+        body: {
+          state: VALID_STATE,
+          redirectUri: VALID_REDIRECT_URI,
+          decision: "approve",
+          accountId: "sandbox_acc_1",
+          scopes: ["sandbox:read", "sandbox:profile"],
+          codeChallenge: VALID_PKCE_CHALLENGE,
+          codeChallengeMethod: "S256",
+        },
+      });
+
+      // Quotes/backslash scope rejected with safe error without echoing input
+      const badScopeRes = await request(app)
+        .post("/test/sandbox/authorize")
+        .send({
+          state: VALID_STATE,
+          redirectUri: VALID_REDIRECT_URI,
+          decision: "approve",
+          scopes: ['sandbox:"secret_quote"'],
+        });
+      expect(badScopeRes.status).toBe(400);
+      expect(badScopeRes.body.code).toBe(ERROR_CODES.VALIDATION_ERROR);
+      expect(JSON.stringify(badScopeRes.body)).not.toContain("secret_quote");
     });
   });
 });
