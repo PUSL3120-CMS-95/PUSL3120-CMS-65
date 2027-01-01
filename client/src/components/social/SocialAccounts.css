@@ -529,6 +529,100 @@
     font-weight: 500;
 }
 
+/* Sandbox OAuth Consent Page */
+
+.m2-consent-card {
+    max-width: 720px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+}
+
+.m2-consent-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+.m2-consent-header h2 {
+    margin: 0;
+}
+
+.m2-consent-back-link {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--color-muted);
+    white-space: nowrap;
+}
+
+.m2-consent-back-link:hover {
+    color: var(--color-text);
+}
+
+.m2-consent-error-panel {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+}
+
+.m2-consent-back-button:hover {
+    text-decoration: none;
+}
+
+.m2-consent-meta {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    padding: 14px 16px;
+    border: 1px solid #f0f0f0;
+    border-radius: 8px;
+    background: #fafafa;
+}
+
+.m2-consent-meta > div {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.m2-consent-meta-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--color-muted);
+}
+
+.m2-consent-meta strong {
+    font-size: 13px;
+    color: var(--color-text);
+    overflow-wrap: anywhere;
+}
+
+.m2-consent-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.m2-consent-section-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--color-text);
+}
+
+.m2-consent-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding-top: 14px;
+    border-top: 1px solid var(--color-border);
+}
+
 /* Responsive */
 
 @media (max-width: 768px) {
@@ -536,7 +630,8 @@
         grid-template-columns: 1fr;
     }
 
-    .m2-account-meta-grid {
+    .m2-account-meta-grid,
+    .m2-consent-meta {
         grid-template-columns: 1fr;
     }
 
@@ -551,5 +646,9 @@
 
     .m2-picker-item {
         flex-wrap: wrap;
+    }
+
+    .m2-consent-actions button {
+        flex: 1 1 140px;
     }
 }
